@@ -1021,13 +1021,16 @@ func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (s
 	if h.postAuthPersistHook != nil {
 		persistedRecord := record
 		if data, errRead := os.ReadFile(savedPath); errRead == nil && len(data) > 0 {
-			auths := synthesizer.SynthesizeAuthFile(&synthesizer.SynthesisContext{
+			auths, errSynthesize := synthesizer.SynthesizeAuthFile(&synthesizer.SynthesisContext{
 				Config:           h.cfg,
 				AuthDir:          filepath.Dir(savedPath),
 				Now:              time.Now(),
 				IDGenerator:      synthesizer.NewStableIDGenerator(),
 				PluginAuthParser: h.pluginHost,
 			}, savedPath, data)
+			if errSynthesize != nil {
+				return savedPath, fmt.Errorf("synthesize persisted auth failed: %w", errSynthesize)
+			}
 			for _, auth := range auths {
 				if auth != nil && (auth.ID == record.ID || len(auths) == 1) {
 					persistedRecord = auth

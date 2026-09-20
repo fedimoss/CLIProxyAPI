@@ -1002,19 +1002,16 @@ database:
 # 如果请求中传递了cli_user_id，则以该值为准。
 cli-user-id: "u_10001"
 
-# OAuth 账号健康复检设置
+# OAuth 账号健康复检设置。
+# 复检范围：仅针对被判为"额度受限"（状态3）的 OAuth 账号；复检通过刷新凭证验证存活，
+# 可用时自动恢复为启用（状态1）。所有 OAuth 渠道均生效；API Key 凭证不参与复检。
+# 复检失败（网络错误/超时等）不会停用账号，账号会保留在状态3并按指数退避降低复检频率。
 oauth-health-probe:
   # OAuth 定时复检的并发数，账号数量较多时可适当调大以加快复检速度
   max-workers: 16
-  # 周额度剩余百分比低于这个值时，OAuth 账号会被判定为额度不足
+  # 周额度剩余百分比低于这个值时，OAuth 账号会被判定为额度不足（状态3）。
+  # 判定依据：调用报错响应（usage_limit_reached 等），以及账号自身流量返回的
+  # 周额度窗口信号（Codex/Claude/Devin 会随响应携带；其余渠道仅在报错时判定）。
   min-remaining-weekly-percent: 90
   # OAuth 账号定时复检的间隔，单位为分钟
   interval-minutes: 15
-#     - models:
-#         - name: "gpt-*" # Supports wildcards (e.g., "gpt-*")
-#           protocol: "codex"
-#       params:
-#         # Flat tools array (standard OpenAI format or Codex CLI < 0.154):
-#         - 'tools.#(name=="apply_patch")'
-#         # Nested additional_tools structure in input[] (Codex CLI >= 0.154 "Responses Lite"):
-#         - 'input.#(type=="additional_tools")#.tools.#(name=="functions")#.tools.#(name=="apply_patch")#'

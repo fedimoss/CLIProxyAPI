@@ -32,7 +32,7 @@ func BuildAuthChangeDetails(oldAuth, newAuth *coreauth.Auth) []string {
 	oldProxy := strings.TrimSpace(oldAuth.ProxyURL)
 	newProxy := strings.TrimSpace(newAuth.ProxyURL)
 	if oldProxy != newProxy {
-		changes = append(changes, fmt.Sprintf("proxy_url: %s -> %s", formatURL(oldProxy), formatURL(newProxy)))
+		changes = append(changes, fmt.Sprintf("proxy_url: %s -> %s", formatProxyURL(oldProxy), formatProxyURL(newProxy)))
 	}
 
 	// Compare disabled

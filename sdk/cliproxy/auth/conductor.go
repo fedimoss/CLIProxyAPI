@@ -59,15 +59,13 @@ const (
 	refreshMaxConcurrency                    = 16
 	refreshPendingBackoff                    = time.Minute
 	refreshFailureBackoff                    = 5 * time.Minute
-	refreshIneffectiveBackoff                = 30 * time.Second
-	healthProbeTimeout                       = 15 * time.Second
-	healthProbeMaxGap                        = 2 * time.Minute
-	healthProbeMaxWorkers                    = internalconfig.DefaultOAuthHealthProbeMaxWorkers
-	quotaBackoffBase                         = time.Second
-	quotaBackoffMax                          = 30 * time.Minute
-	healthProbeMinimumRemainingWeeklyPercent = 90
-	codexHealthProbeUserAgent                = "codex_cli_rs/0.76.0 (Debian 13.0.0; x86_64) WindowsTerminal"
-	healthProbePersistTimeout                = 5 * time.Second
+	refreshIneffectiveBackoff = 30 * time.Second
+	healthProbeTimeout        = 15 * time.Second
+	healthProbeMaxGap         = 2 * time.Minute
+	quotaBackoffBase          = time.Second
+	quotaBackoffMax           = 30 * time.Minute
+	codexHealthProbeUserAgent = "codex_cli_rs/0.76.0 (Debian 13.0.0; x86_64) WindowsTerminal"
+	healthProbePersistTimeout = 5 * time.Second
 )
 
 // Result 捕获执行结果，用于调整认证状态。
@@ -227,8 +225,9 @@ type Manager struct {
 	refreshCancel   context.CancelFunc
 	refreshLoop     *authAutoRefreshLoop
 	healthSemaphore atomic.Value
-	healthProbeAt   sync.Map
-	healthProbeBusy sync.Map
+	// probeMu guards probeStates, which tracks the credential-probe schedule and backoff.
+	probeMu     sync.Mutex
+	probeStates map[string]*credentialProbeState
 
 	requestPrepareLocks sync.Map
 	// refreshLocks serializes credential refresh per auth ID so concurrent

@@ -18,44 +18,54 @@ func (m *Manager) Remove(ctx context.Context, id string) {
 	}
 	_ = ctx
 
-	var provider string
 	m.mu.Lock()
-	if existing, ok := m.authByIDLocked(id); ok && existing != nil {
-		provider = strings.TrimSpace(existing.Provider)
+	existing, _ := m.authByIDLocked(id)
+	if existing == nil {
+		m.mu.Unlock()
+		return
 	}
+	provider := strings.TrimSpace(existing.Provider)
 	delete(m.auths, id)
 	delete(m.inactiveAuths, id)
 	if m.modelPoolOffsets != nil {
 		delete(m.modelPoolOffsets, id)
 	}
-
-	// Remove from home-runtime session caches.
-	for sessionID, auths := range m.homeRuntimeAuths {
-		if auths == nil {
+	for sessionID, sessionAuths := range m.homeRuntimeAuths {
+		if sessionAuths == nil {
 			continue
 		}
-		delete(auths, id)
-		if len(auths) == 0 {
+		delete(sessionAuths, id)
+		if len(sessionAuths) == 0 {
 			delete(m.homeRuntimeAuths, sessionID)
 		}
 	}
+	if m.authEpochs == nil {
+		m.authEpochs = make(map[string]uint64)
+	}
+	if existing.RegistrationEpoch > m.authEpochs[id] {
+		m.authEpochs[id] = existing.RegistrationEpoch
+	}
+	m.authEpochs[id]++
+	tombstoneEpoch := m.authEpochs[id]
 	m.mu.Unlock()
 
-	m.rebuildAPIKeyModelAliasFromRuntimeConfig()
+	if !shouldDeferAPIKeyModelAliasRebuild(ctx) {
+		m.rebuildAPIKeyModelAliasFromRuntimeConfig()
+	}
 	if m.scheduler != nil {
-		m.scheduler.removeAuth(id)
+		m.scheduler.RecordRemovalTombstone(id, tombstoneEpoch)
 	}
 	m.queueRefreshUnschedule(id)
 	m.invalidateSessionAffinity(id)
 
-	if provider == "" {
-		return
-	}
-	if exec, ok := m.Executor(provider); ok && exec != nil {
-		if closer, okCloser := exec.(ExecutionSessionCloser); okCloser {
-			closer.CloseExecutionSession(CloseAllExecutionSessionsID)
+	if provider != "" {
+		if exec, ok := m.Executor(provider); ok && exec != nil {
+			if closer, okCloser := exec.(ExecutionSessionCloser); okCloser {
+				closer.CloseExecutionSession(CloseAllExecutionSessionsID)
+			}
 		}
 	}
+	m.persistCooldownStates(context.Background())
 }
 
 func (m *Manager) invalidateSessionAffinity(authID string) {

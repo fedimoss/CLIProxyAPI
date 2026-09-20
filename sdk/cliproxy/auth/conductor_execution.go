@@ -527,7 +527,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				stateModel = canonicalModelKey(routeModel)
 			}
 			result := Result{AuthID: auth.ID, Provider: provider, Model: stateModel, RouteModel: routeModel, Success: false, Error: resultErrorFromError(errPrepare), Options: pickOpts}
-			m.MarkResultLocal(execCtx, result)
+			m.MarkResult(execCtx, result)
 			lastErr = errPrepare
 			continue
 		}
@@ -622,7 +622,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				if isResponsesCompactAvailabilityNeutralError(execOpts, errExec, result.Error) {
 					m.recordAvailabilityNeutralResult(execCtx, result)
 				} else {
-					m.MarkResultLocal(execCtx, result)
+					m.MarkResult(execCtx, result)
 				}
 				if okAction {
 					if isRequestScopedStop(action, okAction) {
@@ -643,7 +643,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				}
 				continue
 			}
-			m.MarkResultLocal(execCtx, result)
+			m.MarkResult(execCtx, result)
 			attemptAliasResult := resolveAttemptAliasResult(routing, auth, routeModel, upstreamModel, aliasResult)
 			rewriteForceMappedResponse(&resp, attemptAliasResult)
 			return resp, nil
@@ -740,7 +740,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 				stateModel = canonicalModelKey(routeModel)
 			}
 			result := Result{AuthID: auth.ID, Provider: provider, Model: stateModel, RouteModel: routeModel, Success: false, Error: resultErrorFromError(errPrepare), Options: pickOpts, SkipQuotaObservation: true}
-			m.MarkResultLocal(execCtx, result)
+			m.MarkResult(execCtx, result)
 			lastErr = errPrepare
 			continue
 		}
@@ -839,7 +839,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 					if isCredentialScopedError(errExec) {
 						result.CredentialScope = true
 					}
-					m.MarkResultLocal(execCtx, result)
+					m.MarkResult(execCtx, result)
 				}
 				if okAction {
 					if isRequestScopedStop(action, okAction) {
@@ -860,7 +860,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 				}
 				continue
 			}
-			m.MarkResultLocal(execCtx, result)
+			m.MarkResult(execCtx, result)
 			attemptAliasResult := resolveAttemptAliasResult(routing, auth, routeModel, upstreamModel, aliasResult)
 			rewriteForceMappedResponse(&resp, attemptAliasResult)
 			return resp, nil
@@ -1090,7 +1090,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				m.reportHomeResult(execCtx, result, auth)
 				releaseAttempt()
 			} else {
-				m.MarkResultLocal(execCtx, result)
+				m.MarkResult(execCtx, result)
 			}
 			lastErr = errPrepare
 			if homeMode {

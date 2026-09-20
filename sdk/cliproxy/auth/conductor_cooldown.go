@@ -768,6 +768,9 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 	shouldResumeModel := false
 	shouldSuspendModel := false
 	shouldUnregisterClient := false
+	// credentialParked reports that a credential-level verdict already decided this credential's
+	// state, so the passive weekly check must not second-guess it.
+	credentialParked := false
 	suspendReason := ""
 	clearModelQuota := false
 	setModelQuota := false
@@ -819,37 +822,18 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 				clearAuthStateOnSuccess(auth, now)
 			}
 		} else {
-			// ── MarkResult 路径：配额耗尽检测 ──
-			// 判断条件：响应中包含 "type":"usage_limit_reached" 且 resets_in_seconds > 1800（30分钟）。
-			// 响应示例：{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached",
-			//   "plan_type":"plus","resets_at":1776326990,"resets_in_seconds":86400}}
-			// 命中后将账号标记为配额受限（状态3），从内存中取消注册，等待定时健康探测复检恢复。
-			// 注意：此处只处理 type 为 "usage_limit_reached" 字符串的错误格式，不涉及布尔值 usage_limit_reached。
-			if isUsageLimitReachedShortResetResultError(result.Error) {
-				quotaReason := "quota exhausted (usage_limit_reached)"
-				failure := extractCliproxyFailureReasonLocal(result.Error.Message, m.oauthHealthProbeMinRemainingWeeklyPercent())
-				if failure != nil && strings.TrimSpace(failure.Reason) != "" {
-					quotaReason = strings.TrimSpace(failure.Reason)
-				}
-				applyAuthQuotaLimitedState(auth, result, quotaReason, now)
+			// A credential-level verdict (exhausted quota, deactivated account) parks the whole
+			// credential: it leaves routing and the periodic probe re-checks it later. Anything
+			// the classifier does not recognise keeps its ordinary per-model cooldown handling,
+			// so an unknown upstream error never disables an account.
+			signal := classifyCredentialError(result.Error, m.oauthHealthProbeMinRemainingWeeklyPercent())
+			if verdict, okVerdict := verdictForSignal(signal); okVerdict {
+				applyCredentialVerdictLocked(auth, verdict, now)
+				clearCredentialModelState(auth, modelKey, verdict, now)
 				_ = m.persist(ctx, auth)
 				authSnapshot = auth.Clone()
 				shouldUnregisterClient = true
-			} else if reason, okDisable := autoDisableReason(result.Error); okDisable {
-				// 401 未授权错误：区分配额受限和账号失活两种情况。
-				failure := extractCliproxyFailureReasonLocal(result.Error.Message, m.oauthHealthProbeMinRemainingWeeklyPercent())
-				if failure != nil && failure.QuotaLimited {
-					quotaReason := reason
-					if failure.Reason != "" {
-						quotaReason = failure.Reason
-					}
-					applyAuthQuotaLimitedState(auth, result, quotaReason, now)
-				} else {
-					disableAuthForPermanentFailure(auth, result, reason, now)
-				}
-				_ = m.persist(ctx, auth)
-				authSnapshot = auth.Clone()
-				shouldUnregisterClient = true
+				credentialParked = true
 			} else if modelKey != "" {
 				if !shouldSkipCredentialCooldown(result.Error) {
 					disableCooling := m.cooldownDisabledForAuth(auth)
@@ -1017,6 +1001,16 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 			auth.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now)
 			if modelState != nil {
 				modelState.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now)
+			}
+		}
+		// Passive weekly threshold: a credential whose own successful traffic reports the weekly
+		// window below the configured floor is parked before it starts failing requests. This is
+		// what keeps the threshold meaningful without a full sweep of every credential.
+		if result.Success && !credentialParked && IsAuthActiveForRouting(auth) && !hasCredentialQuotaCooldown(auth, now) {
+			if verdict, okThreshold := m.passiveQuotaVerdict(auth); okThreshold {
+				applyCredentialVerdictLocked(auth, verdict, now)
+				clearCredentialModelState(auth, modelKey, verdict, now)
+				shouldUnregisterClient = true
 			}
 		}
 
@@ -2207,17 +2201,12 @@ func isRequestInvalidError(err error) bool {
 		return false
 	}
 	status := statusCodeFromError(err)
-	// A 401 that identifies a credential failure (deactivated account, expired
-	// credential, ...) must disable the credential and fall back to a sibling
-	// rather than abort the caller's request, even when the upstream body also
-	// carries a generic invalid_request_error type.
-	if status == http.StatusUnauthorized {
-		var credentialErr *Error
-		if errors.As(err, &credentialErr) && credentialErr != nil {
-			if _, okDisable := autoDisableReason(credentialErr); okDisable {
-				return false
-			}
-		}
+	// A credential verdict (deactivated account, exhausted quota, ...) is a credential failure,
+	// never a request fault: the caller must fail over to a sibling instead of being told the
+	// request was invalid, even when the upstream body also carries a generic
+	// invalid_request_error type. The threshold is irrelevant here, so it stays disabled.
+	if signal := classifyCredentialError(err, 0); signal.Kind != CredentialSignalNone {
+		return false
 	}
 	if clienterror.IsRequestFault(status, err) {
 		return true
@@ -2374,131 +2363,6 @@ func nextQuotaCooldown(prevLevel int, disableCooling bool) (time.Duration, int) 
 		return quotaBackoffMax, prevLevel
 	}
 	return cooldown, prevLevel + 1
-}
-
-func autoDisableReason(resultErr *Error) (string, bool) {
-	if resultErr == nil {
-		return "", false
-	}
-	raw := strings.TrimSpace(resultErr.Message)
-	if raw == "" {
-		return "", false
-	}
-	type providerErrorEnvelope struct {
-		Status int    `json:"status"`
-		Detail string `json:"detail"`
-	}
-
-	var parsed providerErrorEnvelope
-	if !json.Valid([]byte(raw)) || json.Unmarshal([]byte(raw), &parsed) != nil {
-		return "", false
-	}
-	if statusCodeFromResult(resultErr) == http.StatusUnauthorized && parsed.Status == http.StatusUnauthorized {
-		return raw, true
-	}
-	// {"detail":"Unauthorized"}
-	if strings.EqualFold(strings.TrimSpace(parsed.Detail), "Unauthorized") {
-		return raw, true
-	}
-	return "", false
-}
-func disableAuthForPermanentFailure(auth *Auth, result Result, reason string, now time.Time) {
-	if auth == nil {
-		return
-	}
-	statusMessage := FormatAutoDisabledStatusMessage(reason, now)
-	auth.DBStatus = DBStatusDisabled
-	auth.Disabled = true
-	auth.Unavailable = false
-	auth.Status = StatusDisabled
-	auth.StatusMessage = statusMessage
-	auth.UpdatedAt = now
-	auth.NextRetryAfter = time.Time{}
-	auth.Quota = QuotaState{}
-	auth.LastError = disabledResultError(result.Error, reason)
-
-	if result.Model == "" {
-		return
-	}
-	state := ensureModelState(auth, result.Model)
-	state.Status = StatusDisabled
-	state.StatusMessage = statusMessage
-	state.Unavailable = false
-	state.NextRetryAfter = time.Time{}
-	state.Quota = QuotaState{}
-	state.UpdatedAt = now
-	state.LastError = disabledResultError(result.Error, reason)
-}
-
-// applyAuthQuotaLimitedState 将认证标记为配额受限状态（DBStatus=QuotaLimited）。
-// 配额受限的账号不会被选号路由，但定时健康探测会持续复检，额度恢复后自动重新激活。
-func applyAuthQuotaLimitedState(auth *Auth, result Result, reason string, now time.Time) {
-	if auth == nil {
-		return
-	}
-	auth.DBStatus = DBStatusQuotaLimited
-	auth.Disabled = false
-	auth.Unavailable = true
-	auth.Status = StatusError
-	auth.StatusMessage = strings.TrimSpace(reason)
-	auth.UpdatedAt = now
-	auth.Quota = QuotaState{Exceeded: true, Reason: "quota"}
-	if result.Error != nil {
-		auth.LastError = &Error{
-			Code:       "quota_limited",
-			Message:    strings.TrimSpace(reason),
-			HTTPStatus: result.Error.HTTPStatus,
-		}
-	}
-	if result.Model == "" {
-		return
-	}
-	state := ensureModelState(auth, result.Model)
-	state.Status = StatusError
-	state.StatusMessage = strings.TrimSpace(reason)
-	state.Unavailable = true
-	state.UpdatedAt = now
-}
-
-// isUsageLimitReachedShortResetResultError 判断错误是否为配额耗尽（type="usage_limit_reached" 且 resets_in_seconds > 1800）。
-// 用于 MarkResult 路径：当 OAuth 账号请求返回包含 usage_limit_reached 错误且重置时间超过30分钟时，
-// 将其标记为配额受限（状态3）而非账号失活，等待定时健康探测复检恢复。
-// 响应格式示例：{"error":{"type":"usage_limit_reached","resets_in_seconds":86400}}
-func isUsageLimitReachedShortResetResultError(resultErr *Error) bool {
-	if resultErr == nil {
-		return false
-	}
-	raw := strings.TrimSpace(resultErr.Message)
-	if raw == "" {
-		return false
-	}
-	decoded := decodePossibleJSONPayloadLocal(raw)
-	data, ok := decoded.(map[string]any)
-	if !ok {
-		return false
-	}
-	if hasUsageLimitReachedShortResetFields(data) {
-		return true
-	}
-	errorData, ok := decodePossibleJSONPayloadLocal(data["error"]).(map[string]any)
-	if !ok {
-		return false
-	}
-	return hasUsageLimitReachedShortResetFields(errorData)
-}
-
-// hasUsageLimitReachedShortResetFields 检查 JSON 数据中 type 是否为 "usage_limit_reached"（字符串）且 resets_in_seconds > 1800（30分钟）。
-// 仅用于 MarkResult 路径，处理错误响应格式。
-func hasUsageLimitReachedShortResetFields(data map[string]any) bool {
-	if len(data) == 0 {
-		return false
-	}
-	errType, okType := stringValueFromAnyLocal(data["type"])
-	if !okType || !strings.EqualFold(strings.TrimSpace(errType), "usage_limit_reached") {
-		return false
-	}
-	resetsInSeconds, _ := intValueFromAnyLocal(data["resets_in_seconds"])
-	return resetsInSeconds > 1800
 }
 
 func disabledResultError(resultErr *Error, reason string) *Error {

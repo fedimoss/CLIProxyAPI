@@ -236,18 +236,12 @@ func (h *Handler) APICall(c *gin.Context) {
 	respBodyStr := string(respBody)
 
 	// ── APICall 路径：额度耗尽检测 ──
-	// 与 MarkResult 路径不同，此处复用定时健康探测的完整判断逻辑（extractCliproxyFailureReasonLocal），
-	// 通过 config.yaml 中 min-remaining-weekly-percent 阈值判断额度是否充足。
-	// 支持的响应格式：
-	//   1. 标准 error/rate_limit 格式（健康探测已支持）
-	//   2. Codex usage 数组格式，例：
-	//      [{"type":"codex","usage_limit_reached":false,...,
-	//        "usage":[{"type":"code_search","usage_limit_reached":true,"resets_in_seconds":86400,...}]}]
-	// 判断条件：usage_limit_reached 为 true（布尔值）且 resets_in_seconds > 1800（30分钟）时标记为状态3。
-	// 命中后从内存中取消注册并移除模型注册，等待定时健康探测复检恢复。
+	// The panel fetches a credential's usage endpoint through this endpoint, so the response is
+	// classified with the same classifier the execution path and the periodic probe use. A
+	// verdict parks the credential (status 3) until the periodic probe re-checks it.
 	if auth != nil && h.authManager != nil {
-		if quotaLimited, reason := h.authManager.CheckQuotaExhaustion(respBodyStr); quotaLimited {
-			h.applyQuotaLimitForAuth(c.Request.Context(), auth, reason)
+		if verdict, ok := h.authManager.CredentialVerdictForBody(resp.StatusCode, respBodyStr); ok {
+			h.applyCredentialVerdictForAuth(c.Request.Context(), auth, verdict)
 		}
 	}
 
@@ -1039,29 +1033,20 @@ func buildProxyTransport(proxyStr string) *http.Transport {
 	return transport
 }
 
-// applyQuotaLimitForAuth 将 OAuth 账号标记为配额受限（状态3），
-// 从内存中取消注册并移除模型注册。
-func (h *Handler) applyQuotaLimitForAuth(ctx context.Context, auth *coreauth.Auth, reason string) {
+// applyCredentialVerdictForAuth persists a credential verdict reported by an upstream body the
+// panel fetched. The auth is a manager clone, so the update goes through Manager.Update to keep
+// the usual lifecycle bookkeeping (counters, generation, hooks).
+func (h *Handler) applyCredentialVerdictForAuth(ctx context.Context, auth *coreauth.Auth, verdict coreauth.CredentialVerdict) {
 	if auth == nil || h.authManager == nil {
 		return
 	}
-	if strings.TrimSpace(reason) == "" {
-		reason = "quota exhausted"
+	coreauth.ApplyCredentialVerdictTo(auth, verdict)
+	if _, errUpdate := h.authManager.Update(ctx, auth); errUpdate != nil {
+		log.WithError(errUpdate).WithField("auth_id", auth.ID).Warn("failed to persist credential verdict")
+		return
 	}
-	now := time.Now()
-	auth.DBStatus = coreauth.DBStatusQuotaLimited
-	auth.Disabled = false
-	auth.Unavailable = true
-	auth.Status = coreauth.StatusError
-	auth.StatusMessage = strings.TrimSpace(reason)
-	auth.LastError = &coreauth.Error{
-		Code:    "quota_limited",
-		Message: strings.TrimSpace(reason),
-	}
-	auth.UpdatedAt = now
-	auth.Quota = coreauth.QuotaState{Exceeded: true, Reason: "quota"}
-	auth.NextRetryAfter = time.Time{}
-	_, _ = h.authManager.Update(ctx, auth)
 	registry.GetGlobalRegistry().UnregisterClient(auth.ID)
-	log.WithField("auth_id", auth.ID).Info("oauth quota exhausted, marked as status 3 and unregistered")
+	log.WithField("auth_id", auth.ID).
+		WithField("status", coreauth.DBStatusForAuth(auth)).
+		Info("credential parked after usage response, unregistered for re-check")
 }
