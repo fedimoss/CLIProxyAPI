@@ -215,8 +215,9 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 		client.Transport = transport
 	}
 
+	projectID := antigravityModelProjectID(auth)
 	if len(baseURLs) == 1 {
-		return s.fetchAntigravityModelHintsFromURL(probeCtx, client, baseURLs[0], accessToken)
+		return s.fetchAntigravityModelHintsFromURL(probeCtx, client, baseURLs[0], accessToken, projectID)
 	}
 
 	type probeResult struct {
@@ -226,7 +227,7 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 	ch := make(chan probeResult, len(baseURLs))
 	for _, baseURL := range baseURLs {
 		go func(url string) {
-			h, status := s.fetchAntigravityModelHintsFromURL(probeCtx, client, url, accessToken)
+			h, status := s.fetchAntigravityModelHintsFromURL(probeCtx, client, url, accessToken, projectID)
 			ch <- probeResult{hints: h, status: status}
 		}(baseURL)
 	}
@@ -258,10 +259,42 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 	return antigravityModelCapabilityHints{}, overallStatus
 }
 
-func (s *Service) fetchAntigravityModelHintsFromURL(ctx context.Context, client *http.Client, baseURL string, accessToken string) (antigravityModelCapabilityHints, antigravityProbeStatus) {
-	req, errReq := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+antigravityModelsPath, strings.NewReader(`{}`))
-	if errReq != nil {
+func (s *Service) fetchAntigravityModelHintsFromURL(ctx context.Context, client *http.Client, baseURL string, accessToken string, projectID string) (antigravityModelCapabilityHints, antigravityProbeStatus) {
+	// The quota windows only come back for a project-scoped request, so the project goes first and
+	// an empty body is the fallback: a project this token cannot see answers 403 rather than
+	// degrading the response.
+	requestBodies := []string{antigravityModelFetchBody(projectID), `{}`}
+	body, status := s.fetchAntigravityModelHintsWithBody(ctx, client, baseURL, accessToken, requestBodies[0])
+	if status == antigravityProbeStatusAuthError && strings.TrimSpace(projectID) != "" {
+		body, status = s.fetchAntigravityModelHintsWithBody(ctx, client, baseURL, accessToken, requestBodies[1])
+	}
+	if status != antigravityProbeStatusSuccess {
+		return antigravityModelCapabilityHints{}, status
+	}
+	hints, ok := parseAntigravityModelCapabilityHints(body)
+	if !ok {
 		return antigravityModelCapabilityHints{}, antigravityProbeStatusTransientError
+	}
+	return hints, antigravityProbeStatusSuccess
+}
+
+// antigravityModelFetchBody builds the fetchAvailableModels request body.
+func antigravityModelFetchBody(projectID string) string {
+	projectID = strings.TrimSpace(projectID)
+	if projectID == "" {
+		return `{}`
+	}
+	payload, errMarshal := json.Marshal(map[string]string{"project": projectID})
+	if errMarshal != nil {
+		return `{}`
+	}
+	return string(payload)
+}
+
+func (s *Service) fetchAntigravityModelHintsWithBody(ctx context.Context, client *http.Client, baseURL string, accessToken string, requestBody string) ([]byte, antigravityProbeStatus) {
+	req, errReq := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+antigravityModelsPath, strings.NewReader(requestBody))
+	if errReq != nil {
+		return nil, antigravityProbeStatusTransientError
 	}
 	req.Close = true
 	req.Header.Set("Content-Type", "application/json")
@@ -270,7 +303,7 @@ func (s *Service) fetchAntigravityModelHintsFromURL(ctx context.Context, client 
 
 	resp, errDo := client.Do(req)
 	if errDo != nil {
-		return antigravityModelCapabilityHints{}, antigravityProbeStatusTransientError
+		return nil, antigravityProbeStatusTransientError
 	}
 	defer func() {
 		if errClose := resp.Body.Close(); errClose != nil {
@@ -278,20 +311,33 @@ func (s *Service) fetchAntigravityModelHintsFromURL(ctx context.Context, client 
 		}
 	}()
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return antigravityModelCapabilityHints{}, antigravityProbeStatusAuthError
+		return nil, antigravityProbeStatusAuthError
 	}
 	body, errRead := io.ReadAll(resp.Body)
 	if errRead != nil {
-		return antigravityModelCapabilityHints{}, antigravityProbeStatusTransientError
+		return nil, antigravityProbeStatusTransientError
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return antigravityModelCapabilityHints{}, antigravityProbeStatusTransientError
+		return nil, antigravityProbeStatusTransientError
 	}
-	hints, ok := parseAntigravityModelCapabilityHints(body)
-	if !ok {
-		return antigravityModelCapabilityHints{}, antigravityProbeStatusTransientError
+	return body, antigravityProbeStatusSuccess
+}
+
+// antigravityModelProjectID reads the project the credential belongs to. It is the same value the
+// management panel resolves before asking for the quota summary.
+func antigravityModelProjectID(auth *coreauth.Auth) string {
+	if auth == nil {
+		return ""
 	}
-	return hints, antigravityProbeStatusSuccess
+	if auth.Metadata != nil {
+		if pid, ok := auth.Metadata["project_id"].(string); ok && strings.TrimSpace(pid) != "" {
+			return strings.TrimSpace(pid)
+		}
+	}
+	if auth.Attributes != nil {
+		return strings.TrimSpace(auth.Attributes["project_id"])
+	}
+	return ""
 }
 
 func (s *Service) antigravityModelFetchProxyURL(auth *coreauth.Auth) string {
