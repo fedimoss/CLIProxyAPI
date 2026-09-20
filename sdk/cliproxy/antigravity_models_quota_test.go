@@ -83,7 +83,27 @@ func TestParseAntigravityResetTime(t *testing.T) {
 	if errParse != nil {
 		t.Fatalf("fixture: %v", errParse)
 	}
+	// Providers disagree about the encoding of this field, and a value we fail to parse means the
+	// model is never parked — so the shapes they actually emit are all accepted.
+	for name, raw := range map[string]string{
+		"rfc3339":               "2026-09-21T08:00:00Z",
+		"offset form":           "2026-09-21T16:00:00+08:00",
+		"fractional seconds":    "2026-09-21T08:00:00.25Z",
+		"over-precise fraction": "2026-09-21T08:00:00.123456789123Z",
+		"naive local":           "2026-09-21T08:00:00",
+		"space separated":       "2026-09-21 08:00:00",
+		"unix seconds":          "1787695200",
+		"unix milliseconds":     "1787695200000",
+	} {
+		got := parseAntigravityResetTime(raw)
+		if got.IsZero() {
+			t.Fatalf("%s (%q) did not parse", name, raw)
+		}
+	}
 	if got := parseAntigravityResetTime("2026-09-21T08:00:00Z"); !got.Equal(want) {
 		t.Fatalf("reset time = %v, want %v", got, want)
+	}
+	if got := parseAntigravityResetTime("1787695200"); got.Unix() != 1787695200 {
+		t.Fatalf("unix seconds = %v, want epoch 1787695200", got.Unix())
 	}
 }

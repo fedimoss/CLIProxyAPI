@@ -161,3 +161,50 @@ func TestApplyModelQuotaObservations_DoesNotReleaseRequestFailures(t *testing.T)
 		t.Fatalf("request-driven cooldown was released by a quota observation: %#v", state)
 	}
 }
+
+// TestMarkResult_SuccessKeepsAnActiveQuotaObservation pins the rule that a request which happens
+// to succeed does not raise a quota the operator asked to stay below: providers like Antigravity
+// keep serving under the configured floor, so the threshold — not the request outcome — decides.
+func TestMarkResult_SuccessKeepsAnActiveQuotaObservation(t *testing.T) {
+	t.Parallel()
+
+	manager := NewManager(nil, nil, nil)
+	auth, errRegister := manager.Register(WithSkipPersist(context.Background()), &Auth{
+		ID:       "quota-observation-success-auth",
+		Provider: "antigravity",
+		Status:   StatusActive,
+	})
+	if errRegister != nil || auth == nil {
+		t.Fatalf("Register() auth=%#v err=%v", auth, errRegister)
+	}
+
+	resetAt := time.Now().Add(4 * time.Hour)
+	manager.ApplyModelQuotaObservations(context.Background(), auth.ID, []ModelQuotaObservation{
+		{ModelID: "gemini-3-flash", RemainingFraction: 0.26, ResetAt: resetAt},
+	})
+
+	// A request for that model completes (it can still be served by another credential, or was
+	// already in flight when the observation landed).
+	manager.MarkResult(context.Background(), Result{
+		AuthID:   auth.ID,
+		Provider: "antigravity",
+		Model:    "gemini-3-flash",
+		Success:  true,
+	})
+
+	updated, _ := manager.GetByID(auth.ID)
+	state := updated.ModelStates[canonicalModelKey("gemini-3-flash")]
+	if state == nil || !state.Quota.Exceeded {
+		t.Fatalf("an active quota observation was cleared by a success: %#v", state)
+	}
+	blocked, _, _ := isAuthBlockedForModel(updated, "gemini-3-flash", time.Now())
+	if !blocked {
+		t.Fatal("the model must stay parked until its window resets")
+	}
+
+	// The window resetting does release it, with no further observation needed.
+	blocked, _, _ = isAuthBlockedForModel(updated, "gemini-3-flash", resetAt.Add(time.Minute))
+	if blocked {
+		t.Fatal("the model must be selectable once its window resets")
+	}
+}

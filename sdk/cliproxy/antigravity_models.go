@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -392,19 +393,55 @@ func clampAntigravityFraction(fraction float64) float64 {
 	return fraction
 }
 
-// parseAntigravityResetTime parses the reset timestamp fetchAvailableModels reports (RFC3339).
-// Unparsable or empty values yield the zero time, which the caller treats as "no deadline known".
+// parseAntigravityResetTime parses the reset timestamp fetchAvailableModels reports.
+//
+// Providers disagree about the encoding of this field, so several shapes are accepted: RFC3339
+// with or without fractional seconds, a bare "YYYY-MM-DD HH:MM:SS", and a Unix epoch told apart
+// by magnitude (seconds stay ~1e9 well past the year 2200). An unparsable value yields the zero
+// time, which the caller treats as "no deadline known" and therefore never parks on.
 func parseAntigravityResetTime(raw string) time.Time {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return time.Time{}
 	}
-	parsed, err := time.Parse(time.RFC3339, raw)
-	if err != nil {
-		log.Debugf("antigravity model fetch: unparsable reset time %q: %v", raw, err)
-		return time.Time{}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05",
+		"2006-01-02 15:04:05",
+	} {
+		if parsed, err := time.Parse(layout, normalizeAntigravityFractionalSeconds(raw)); err == nil {
+			return parsed
+		}
 	}
-	return parsed
+	if numeric, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil && numeric > 0 {
+		if numeric < 1e11 {
+			return time.Unix(numeric, 0).UTC()
+		}
+		return time.UnixMilli(numeric).UTC()
+	}
+	if numeric, errParse := strconv.ParseFloat(raw, 64); errParse == nil && numeric > 0 {
+		return time.UnixMilli(int64(numeric * 1000)).UTC()
+	}
+	log.Debugf("antigravity model fetch: unrecognized reset time %q, the model will not be parked", raw)
+	return time.Time{}
+}
+
+// normalizeAntigravityFractionalSeconds trims fractional seconds beyond nanosecond precision,
+// which some providers emit and Go's parser rejects.
+func normalizeAntigravityFractionalSeconds(value string) string {
+	dot := strings.IndexByte(value, '.')
+	if dot < 0 {
+		return value
+	}
+	end := dot + 1
+	for end < len(value) && value[end] >= '0' && value[end] <= '9' {
+		end++
+	}
+	if end-dot-1 <= 9 {
+		return value
+	}
+	return value[:dot+1+9] + value[end:]
 }
 
 func applyAntigravityFetchedModelCapabilities(models []*ModelInfo, hints antigravityModelCapabilityHints) []*ModelInfo {
@@ -547,8 +584,16 @@ func (s *Service) applyAntigravityModelQuota(ctx context.Context, auth *coreauth
 	if len(observations) == 0 {
 		return
 	}
-	if parked := s.coreManager.ApplyModelQuotaObservations(ctx, auth.ID, observations); parked > 0 {
-		log.Debugf("antigravity model quota: %s has %d model(s) below the configured floor", auth.ID, parked)
+	withoutDeadline := 0
+	for _, observation := range observations {
+		if observation.ResetAt.IsZero() {
+			withoutDeadline++
+		}
+	}
+	parked := s.coreManager.ApplyModelQuotaObservations(ctx, auth.ID, observations)
+	if parked > 0 || withoutDeadline > 0 {
+		log.Debugf("antigravity model quota: %s observed %d model(s), %d parked below the floor, %d without a reset time",
+			auth.ID, len(observations), parked, withoutDeadline)
 	}
 }
 

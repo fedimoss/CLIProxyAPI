@@ -94,6 +94,26 @@ func (m *Manager) ApplyModelQuotaObservations(_ context.Context, authID string, 
 	return parked
 }
 
+// clearModelStateOnSuccess clears a model's failure bookkeeping after a successful request, but
+// keeps a quota observation that is still inside its window.
+//
+// A successful request is not evidence that the quota came back: providers such as Antigravity
+// keep serving below the configured floor, so a request succeeding there says nothing about the
+// window the operator asked to stay out of. Only a newer observation or the reset time itself may
+// release it.
+func clearModelStateOnSuccess(state *ModelState, now time.Time) {
+	if state == nil {
+		return
+	}
+	if state.Quota.Exceeded && state.Quota.Reason == "quota" && state.Quota.NextRecoverAt.After(now) &&
+		state.NextRetryAfter.IsZero() && state.LastError == nil {
+		state.Unavailable = true
+		state.UpdatedAt = now
+		return
+	}
+	resetModelState(state, now)
+}
+
 // releaseModelQuotaObservationLocked clears a state that a quota observation parked. Failed
 // requests always leave their own last error behind, so only the observation-shaped state — quota
 // exceeded with no error and no retry deadline of its own — is released here.
