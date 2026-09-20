@@ -78,12 +78,22 @@ type Result struct {
 	Provider string
 	// Model 是请求中使用的上游模型标识符。
 	Model string
-	// Success 标记执行是否成功。
+	// RouteModel is the requested logical route model before alias resolution.
+	RouteModel string
+	// Success marks whether the execution succeeded.
 	Success bool
 	// RetryAfter 携带提供商提供的重试提示（如 429 retryDelay）。
 	RetryAfter *time.Duration
-	// Error 在 Success 为 false 时描述失败原因。
+	// CredentialScope indicates that the failure affects the whole credential across models (e.g. Anthropic 5h/7d unified limits).
+	CredentialScope bool
+	// Error describes the failure when Success is false.
 	Error *Error
+	// Options carries execution request options (headers, metadata, etc.) for result tracking.
+	Options cliproxyexecutor.Options
+	// SkipQuotaObservation reports that this result must not replace the last
+	// observed watermark. Count-tokens requests reuse the credential but are not
+	// generation traffic; their response headers are not a generation snapshot.
+	SkipQuotaObservation bool
 }
 
 // Selector 为执行选择一个认证候选者。
@@ -94,6 +104,12 @@ type Selector interface {
 // Hook 捕获生命周期回调，用于观察认证状态变更。
 type PluginScheduler interface {
 	PickAuth(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error)
+}
+
+// PluginSchedulerAcrossPriorities is an optional interface implemented by schedulers
+// that opt into receiving candidates across all priority tiers.
+type PluginSchedulerAcrossPriorities interface {
+	SchedulerWantsAcrossPriorities() bool
 }
 
 type pluginSchedulerState interface {
@@ -129,7 +145,26 @@ func (NoopHook) OnAuthUpdated(context.Context, *Auth) {}
 // OnResult 实现 Hook 接口。
 func (NoopHook) OnResult(context.Context, Result) {}
 
-// Manager 编排认证生命周期、选择、执行和持久化。
+// ResultPolicy allows inspecting and mutating an execution result before in-memory quota mutations,
+// cooldown persistence, and scheduler/registry publishing.
+// Implementations of ResultPolicy must be safe for concurrent use by multiple goroutines.
+type ResultPolicy interface {
+	ApplyResultPolicy(ctx context.Context, result Result) Result
+}
+
+// ResultPolicyFunc enables using a plain function as a ResultPolicy.
+type ResultPolicyFunc func(ctx context.Context, result Result) Result
+
+// ApplyResultPolicy calls f(ctx, result).
+func (f ResultPolicyFunc) ApplyResultPolicy(ctx context.Context, result Result) Result {
+	return f(ctx, result)
+}
+
+type resultPolicyHolder struct {
+	policy ResultPolicy
+}
+
+// Manager orchestrates auth lifecycle, selection, execution, and persistence.
 type Manager struct {
 	store                     Store
 	cooldownStore             CooldownStateStore
@@ -137,12 +172,14 @@ type Manager struct {
 	executors                 map[string]ProviderExecutor
 	selector                  Selector
 	hook                      Hook
+	resultPolicy              atomic.Pointer[resultPolicyHolder]
 	mu                        sync.RWMutex
+	selectorMu                sync.Mutex
 	configCooldownMu          sync.Mutex
 	auths                     map[string]*Auth
-
 	// inactiveAuths keeps non-routable auth snapshots so their state remains queryable.
 	inactiveAuths map[string]*Auth
+	authEpochs    map[string]uint64
 	scheduler     *authScheduler
 	// pluginScheduler runs outside m.mu before falling back to native selection.
 	pluginScheduler PluginScheduler
@@ -157,8 +194,8 @@ type Manager struct {
 	homeSessionAliases    homeSessionAliasCache
 	// providerOffsets tracks per-model provider rotation state for multi-provider routing.
 
-	providerOffsets            map[string]int
-	homeDispatchBundle         atomic.Pointer[HomeDispatchBundle]
+	providerOffsets             map[string]int
+	homeDispatchBundle          atomic.Pointer[HomeDispatchBundle]
 	homeInFlightPublisherConfig atomic.Pointer[HomeInFlightPublisherConfig]
 
 	// Retry 控制请求重试行为。
@@ -197,9 +234,49 @@ type Manager struct {
 	// refreshLocks serializes credential refresh per auth ID so concurrent
 	// 401 recoveries and auto-refresh workers do not race the same refresh_token.
 	refreshLocks sync.Map
+	// persistLocks serializes disk persistence per auth ID and guards against out-of-order writes.
+	persistLocks sync.Map
 }
 
 // NewManager 使用可选的自定义选择器和钩子构造管理器。
+func NewManager(store Store, selector Selector, hook Hook) *Manager {
+	if selector == nil {
+		selector = &RoundRobinSelector{}
+	}
+	if hook == nil {
+		hook = NoopHook{}
+	}
+	manager := &Manager{
+		store:                 store,
+		executors:             make(map[string]ProviderExecutor),
+		selector:              selector,
+		hook:                  hook,
+		auths:                 make(map[string]*Auth),
+		inactiveAuths:         make(map[string]*Auth),
+		authEpochs:            make(map[string]uint64),
+		homeRuntimeAuths:      make(map[string]map[string]*Auth),
+		homeRuntimeAuthOwners: make(map[string]map[string]*HomeDispatchSelection),
+		homeSessionSelections: make(map[string]map[homeSessionSelectionKey]*HomeDispatchSelection),
+		providerOffsets:       make(map[string]int),
+		modelPoolOffsets:      make(map[string]int),
+		healthSemaphore: func() atomic.Value {
+			v := atomic.Value{}
+			v.Store(make(chan struct{}, internalconfig.DefaultOAuthHealthProbeMaxWorkers))
+			return v
+		}(),
+	}
+	// atomic.Value 要求初始值非 nil。
+	manager.runtimeConfig.Store(&internalconfig.Config{})
+	manager.apiKeyModelAlias.Store(apiKeyModelAliasTable(nil))
+	manager.apiKeyModelRouting.Store(&apiKeyModelRoutingSnapshot{config: &internalconfig.Config{}})
+	defaultInFlightConfig, errInFlightConfig := HomeInFlightPublisherConfigFromConfig(internalconfig.DefaultCredentialInFlightConfig())
+	if errInFlightConfig == nil {
+		manager.ApplyHomeInFlightPublisherConfig(defaultInFlightConfig)
+	}
+	manager.scheduler = newAuthScheduler(selector)
+	return manager
+}
+
 func (m *Manager) setHealthProbeWorkers(workers int) {
 	if m == nil {
 		return
@@ -233,4 +310,28 @@ func (m *Manager) HomeEnabled() bool {
 // RoundTripperProvider 定义了每个认证的 HTTP 传输层的最小提供器接口。
 type RoundTripperProvider interface {
 	RoundTripperFor(auth *Auth) http.RoundTripper
+}
+
+// SetResultPolicy sets an execution result policy invoked before in-memory quota mutations and persistence.
+func (m *Manager) SetResultPolicy(policy ResultPolicy) {
+	if m == nil {
+		return
+	}
+	if policy == nil {
+		m.resultPolicy.Store(nil)
+		return
+	}
+	m.resultPolicy.Store(&resultPolicyHolder{policy: policy})
+}
+
+// ResultPolicy returns the current execution result policy, or nil if none is configured.
+func (m *Manager) ResultPolicy() ResultPolicy {
+	if m == nil {
+		return nil
+	}
+	holder := m.resultPolicy.Load()
+	if holder == nil {
+		return nil
+	}
+	return holder.policy
 }

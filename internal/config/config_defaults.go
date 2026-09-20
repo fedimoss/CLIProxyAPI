@@ -4,6 +4,7 @@ const (
 	DefaultPanelGitHubRepository                     = "https://github.com/router-for-me/Cli-Proxy-API-Management-Center"
 	DefaultPprofAddr                                 = "127.0.0.1:8316"
 	DefaultAuthDir                                   = "~/.cli-proxy-api"
+	DefaultDiscoveryServiceType                      = "_ai-gateway._tcp"
 	DefaultOAuthHealthProbeIntervalMinutes           = 15
 	DefaultOAuthHealthProbeMinRemainingWeeklyPercent = 90
 	// DefaultCLIUserID 用于在未显式传 cli_user_id 时，给数据库模式下的 OAuth 记录做默认关联。
