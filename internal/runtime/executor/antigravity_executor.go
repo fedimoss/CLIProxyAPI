@@ -44,6 +44,14 @@ const (
 	antigravityCreditsHintRefreshTimeout   = 5 * time.Second
 	antigravityShortQuotaCooldownThreshold = 5 * time.Minute
 	antigravityInstantRetryThreshold       = 3 * time.Second
+	// In-place retry budget. Switching credentials throws away the prompt cache, so a rate limit
+	// short enough to outlast is waited out on the same credential instead.
+	antigravityInPlaceRetryAttempts = 2
+	// A provider-wide capacity shortage is retried in place too: another credential would hit the
+	// same wall, so failing over only burns the pool's retry budget.
+	antigravityCapacityRetryAttempts        = 8
+	antigravityCapacityRetryWait            = time.Second
+	antigravityReasonModelCapacityExhausted = "MODEL_CAPACITY_EXHAUSTED"
 	// systemInstruction              = "You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding.You are pair programming with a USER to solve their coding task. The task may require creating a new codebase, modifying or debugging an existing codebase, or simply answering a question.**Absolute paths only****Proactiveness**"
 )
 

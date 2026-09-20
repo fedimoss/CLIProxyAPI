@@ -271,6 +271,37 @@ func decideAntigravity429(body []byte) antigravity429Decision {
 	return decision
 }
 
+// antigravityInPlaceRetryDelay reports how long to wait before repeating the request on the SAME
+// credential, and whether that is worth doing at all.
+//
+// Upstream already classifies both cases this covers — a rate limit short enough to outlast, and a
+// provider-wide capacity shortage — but never acted on the classification, so every such response
+// fell through to a credential switch.
+func antigravityInPlaceRetryDelay(httpStatus int, body []byte, attempts int) (time.Duration, bool) {
+	if httpStatus != http.StatusTooManyRequests {
+		return 0, false
+	}
+	decision := decideAntigravity429(body)
+	switch {
+	case decision.kind == antigravity429DecisionInstantRetrySameAuth:
+		if attempts >= antigravityInPlaceRetryAttempts {
+			return 0, false
+		}
+		wait := time.Second
+		if decision.retryAfter != nil && *decision.retryAfter > 0 {
+			wait = *decision.retryAfter
+		}
+		return wait, true
+	case strings.EqualFold(strings.TrimSpace(decision.reason), antigravityReasonModelCapacityExhausted):
+		if attempts >= antigravityCapacityRetryAttempts {
+			return 0, false
+		}
+		return antigravityCapacityRetryWait, true
+	default:
+		return 0, false
+	}
+}
+
 func antigravityCreditsRetryEnabled(cfg *config.Config) bool {
 	return cfg != nil && cfg.QuotaExceeded.AntigravityCredits
 }

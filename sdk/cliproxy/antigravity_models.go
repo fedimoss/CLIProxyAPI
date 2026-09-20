@@ -72,21 +72,44 @@ func purgeExpiredAntigravityCacheLocked(now time.Time) {
 
 type antigravityFetchAvailableModelsResponse struct {
 	WebSearchModelIDs []string `json:"webSearchModelIds"`
+	// Models carries each model's live quota window. The backend previously discarded everything
+	// but webSearchModelIds; keeping quotaInfo is what lets an exhausted model be parked without
+	// waiting for a request to fail.
+	Models map[string]struct {
+		QuotaInfo *struct {
+			RemainingFraction *float64 `json:"remainingFraction"`
+			ResetTime         string   `json:"resetTime"`
+		} `json:"quotaInfo"`
+	} `json:"models"`
+}
+
+// antigravityModelQuota is one model's quota as reported by fetchAvailableModels.
+type antigravityModelQuota struct {
+	RemainingFraction float64
+	// ResetAt is the parsed reset time; zero when the provider reported none.
+	ResetAt time.Time
 }
 
 type antigravityModelCapabilityHints struct {
 	WebSearchModelIDs map[string]struct{}
+	ModelQuota        map[string]antigravityModelQuota
 }
 
 func (h antigravityModelCapabilityHints) clone() antigravityModelCapabilityHints {
-	if h.WebSearchModelIDs == nil {
-		return antigravityModelCapabilityHints{}
+	cloned := antigravityModelCapabilityHints{}
+	if h.WebSearchModelIDs != nil {
+		cloned.WebSearchModelIDs = make(map[string]struct{}, len(h.WebSearchModelIDs))
+		for k := range h.WebSearchModelIDs {
+			cloned.WebSearchModelIDs[k] = struct{}{}
+		}
 	}
-	cloned := make(map[string]struct{}, len(h.WebSearchModelIDs))
-	for k := range h.WebSearchModelIDs {
-		cloned[k] = struct{}{}
+	if h.ModelQuota != nil {
+		cloned.ModelQuota = make(map[string]antigravityModelQuota, len(h.ModelQuota))
+		for k, v := range h.ModelQuota {
+			cloned.ModelQuota[k] = v
+		}
 	}
-	return antigravityModelCapabilityHints{WebSearchModelIDs: cloned}
+	return cloned
 }
 
 func (s *Service) fetchAntigravityModelCapabilityHintsForAuth(ctx context.Context, auth *coreauth.Auth) antigravityModelCapabilityHints {
@@ -339,7 +362,49 @@ func parseAntigravityModelCapabilityHints(body []byte) (antigravityModelCapabili
 			webSearchModels[modelID] = struct{}{}
 		}
 	}
-	return antigravityModelCapabilityHints{WebSearchModelIDs: webSearchModels}, true
+	var modelQuota map[string]antigravityModelQuota
+	for modelID, model := range parsed.Models {
+		if model.QuotaInfo == nil || model.QuotaInfo.RemainingFraction == nil {
+			continue
+		}
+		normalized := normalizeAntigravityFetchedModelID(modelID)
+		if normalized == "" {
+			continue
+		}
+		if modelQuota == nil {
+			modelQuota = make(map[string]antigravityModelQuota, len(parsed.Models))
+		}
+		modelQuota[normalized] = antigravityModelQuota{
+			RemainingFraction: clampAntigravityFraction(*model.QuotaInfo.RemainingFraction),
+			ResetAt:           parseAntigravityResetTime(model.QuotaInfo.ResetTime),
+		}
+	}
+	return antigravityModelCapabilityHints{WebSearchModelIDs: webSearchModels, ModelQuota: modelQuota}, true
+}
+
+func clampAntigravityFraction(fraction float64) float64 {
+	if fraction < 0 {
+		return 0
+	}
+	if fraction > 1 {
+		return 1
+	}
+	return fraction
+}
+
+// parseAntigravityResetTime parses the reset timestamp fetchAvailableModels reports (RFC3339).
+// Unparsable or empty values yield the zero time, which the caller treats as "no deadline known".
+func parseAntigravityResetTime(raw string) time.Time {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}
+	}
+	parsed, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		log.Debugf("antigravity model fetch: unparsable reset time %q: %v", raw, err)
+		return time.Time{}
+	}
+	return parsed
 }
 
 func applyAntigravityFetchedModelCapabilities(models []*ModelInfo, hints antigravityModelCapabilityHints) []*ModelInfo {
@@ -409,9 +474,6 @@ func (s *Service) asyncProbeAntigravityCapabilities(ctx context.Context, auth *c
 			defer s.antigravityProbeWg.Done()
 		}
 		hints := s.fetchAntigravityModelCapabilityHintsForAuth(probeCtx, authClone)
-		if len(hints.WebSearchModelIDs) == 0 {
-			return
-		}
 		if s == nil {
 			return
 		}
@@ -429,6 +491,14 @@ func (s *Service) asyncProbeAntigravityCapabilities(ctx context.Context, auth *c
 		}
 		aliasMap := s.buildAntigravityReverseAliasMap(authClone)
 
+		// Per-model quota travels with the same response as the capability hints, so it costs no
+		// extra upstream request. Applying it here also keeps the same epoch guards.
+		s.applyAntigravityModelQuota(probeCtx, authClone, aliasMap, hints.ModelQuota)
+
+		if len(hints.WebSearchModelIDs) == 0 {
+			return
+		}
+
 		// Atomically update capabilities on existing registered models if epoch matches
 		updated := GlobalModelRegistry().ApplyClientModelCapabilities(authClone.ID, expectedRegEpoch, func(modelID string, info *ModelInfo) {
 			upstreamID := resolveAntigravityUpstreamModelID(modelID, authClone.Prefix, aliasMap)
@@ -445,6 +515,41 @@ func (s *Service) asyncProbeAntigravityCapabilities(ctx context.Context, auth *c
 			s.coreManager.RefreshSchedulerEntry(authClone.ID)
 		}
 	}()
+}
+
+// applyAntigravityModelQuota maps the fetched per-model quota onto the models this credential
+// actually serves and hands the result to the manager, which parks exhausted models without
+// touching credential status.
+func (s *Service) applyAntigravityModelQuota(ctx context.Context, auth *coreauth.Auth, aliasMap map[string]string, quotas map[string]antigravityModelQuota) {
+	if s == nil || s.coreManager == nil || auth == nil || len(quotas) == 0 {
+		return
+	}
+	models := GlobalModelRegistry().GetModelsForClient(auth.ID)
+	if len(models) == 0 {
+		return
+	}
+	observations := make([]coreauth.ModelQuotaObservation, 0, len(models))
+	for _, model := range models {
+		if model == nil || strings.TrimSpace(model.ID) == "" {
+			continue
+		}
+		upstreamID := resolveAntigravityUpstreamModelID(model.ID, auth.Prefix, aliasMap)
+		quota, ok := quotas[normalizeAntigravityFetchedModelID(upstreamID)]
+		if !ok {
+			continue
+		}
+		observations = append(observations, coreauth.ModelQuotaObservation{
+			ModelID:           model.ID,
+			RemainingFraction: quota.RemainingFraction,
+			ResetAt:           quota.ResetAt,
+		})
+	}
+	if len(observations) == 0 {
+		return
+	}
+	if parked := s.coreManager.ApplyModelQuotaObservations(ctx, auth.ID, observations); parked > 0 {
+		log.Debugf("antigravity model quota: %s has %d model(s) below the configured floor", auth.ID, parked)
+	}
 }
 
 func (s *Service) buildAntigravityReverseAliasMap(auth *coreauth.Auth) map[string]string {

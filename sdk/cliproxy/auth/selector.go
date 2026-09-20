@@ -574,9 +574,34 @@ func availableAuthsFromPriorityBuckets(availableByPriority map[int][]*Auth, allP
 		candidates = append(candidates, bucket...)
 	}
 	if len(candidates) > 1 {
+		// Health bias: inside the chosen priority tier, prefer credentials that have not been
+		// failing. This is a soft bias on purpose — when every candidate is degraded the list is
+		// left as it is, because a degraded credential still beats no credential at all.
+		if healthy := candidatesWithoutDegradedHealth(candidates); len(healthy) > 0 {
+			candidates = healthy
+		}
 		sort.Slice(candidates, func(i, j int) bool { return candidates[i].ID < candidates[j].ID })
 	}
 	return candidates
+}
+
+// candidatesWithoutDegradedHealth drops candidates whose recent failures put them in the lowest
+// health tier. It returns nil when nothing would be dropped, so callers keep the original slice.
+func candidatesWithoutDegradedHealth(candidates []*Auth) []*Auth {
+	if len(candidates) == 0 {
+		return nil
+	}
+	healthy := make([]*Auth, 0, len(candidates))
+	for _, candidate := range candidates {
+		if candidate == nil || candidate.authHealthTier() == authHealthTierRisky {
+			continue
+		}
+		healthy = append(healthy, candidate)
+	}
+	if len(healthy) == len(candidates) {
+		return nil
+	}
+	return healthy
 }
 
 // highestPriorityAuths narrows an availability slice to its highest priority tier while

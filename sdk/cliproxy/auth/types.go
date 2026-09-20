@@ -105,6 +105,9 @@ type Auth struct {
 
 	recentRequests recentRequestRing `json:"-"`
 	indexAssigned  bool              `json:"-"`
+	// health is the in-memory failure history that biases selection away from credentials that
+	// keep failing. Every field is a plain value, so Clone's struct copy carries it.
+	health authHealth `json:"-"`
 }
 
 const (

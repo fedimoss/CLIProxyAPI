@@ -34,6 +34,10 @@ type CredentialSignal struct {
 	HTTPStatus int
 	// WeeklyRemainingPercent is 0..100, or negative when the response carries no weekly window.
 	WeeklyRemainingPercent float64
+	// NonPenalizing marks a failure that says nothing about this credential (a shared upstream
+	// capacity shortage). It may still cool the model down, but it must not count against the
+	// credential's health.
+	NonPenalizing bool
 }
 
 // HasWeeklyRemaining reports whether the response exposed a weekly quota window.
@@ -108,7 +112,16 @@ func classifyCredentialResponse(httpStatus int, body string, minRemainingWeeklyP
 		return signal
 	}
 
-	// 3. A 401 envelope that mirrors the HTTP status is how ChatGPT/Codex report a credential
+	// 3. A shared upstream capacity shortage. Antigravity reports it as a Google rpc ErrorInfo
+	// reason; the credential is fine and must not be charged for it. It deliberately produces no
+	// credential verdict: rotating credentials cannot help while the provider is out of capacity,
+	// so the ordinary model cooldown is the right response, not parking the credential.
+	if credentialCapacityExhausted(decoded) {
+		signal.NonPenalizing = true
+		return signal
+	}
+
+	// 4. A 401 envelope that mirrors the HTTP status is how ChatGPT/Codex report a credential
 	// that must be signed in again.
 	if envelopeStatus, ok := intValueFromAny(root["status"]); ok &&
 		envelopeStatus == http.StatusUnauthorized && signal.HTTPStatus == http.StatusUnauthorized {
@@ -120,7 +133,7 @@ func classifyCredentialResponse(httpStatus int, body string, minRemainingWeeklyP
 		return signal
 	}
 
-	// 4. Rate-limit windows (Codex /wham/usage, websocket quota events). The weekly window
+	// 5. Rate-limit windows (Codex /wham/usage, websocket quota events). The weekly window
 	// occupancy is reported even when it does not trigger a verdict.
 	windowSignal, windowVerdict := signalFromRateLimitWindows(root, minRemainingWeeklyPercent, signal)
 	signal = windowSignal
@@ -128,14 +141,14 @@ func classifyCredentialResponse(httpStatus int, body string, minRemainingWeeklyP
 		return signal
 	}
 
-	// 5. Boolean usage limits nested in the response.
+	// 6. Boolean usage limits nested in the response.
 	usageSignal, usageVerdict := signalFromUsageEntries(root, signal)
 	signal = usageSignal
 	if usageVerdict {
 		return signal
 	}
 
-	// 6. Nested payloads wrap the same shapes one level deeper.
+	// 7. Nested payloads wrap the same shapes one level deeper.
 	for _, key := range []string{"data", "body", "response", "text", "content", "status_message"} {
 		nested, ok := root[key]
 		if !ok {
@@ -161,6 +174,42 @@ func classifyCredentialError(err error, minRemainingWeeklyPercent int) Credentia
 		return signal
 	}
 	return classifyCredentialResponse(statusCodeFromError(err), err.Error(), minRemainingWeeklyPercent)
+}
+
+// credentialCapacityExhausted reports a MODEL_CAPACITY_EXHAUSTED style upstream signal: the
+// provider is out of capacity for the model, and rotating credentials cannot help.
+func credentialCapacityExhausted(value any) bool {
+	root, ok := decodePossibleJSONPayload(value).(map[string]any)
+	if !ok {
+		return false
+	}
+	// The reason sits on the root for a bare ErrorInfo and under error.details for a Google rpc
+	// status envelope, which is how Antigravity reports it.
+	nested, _ := decodePossibleJSONPayload(root["error"]).(map[string]any)
+	for _, candidate := range []map[string]any{root, nested} {
+		if candidate == nil {
+			continue
+		}
+		if reason, okReason := stringValueFromAny(candidate["reason"]); okReason &&
+			strings.EqualFold(strings.TrimSpace(reason), "MODEL_CAPACITY_EXHAUSTED") {
+			return true
+		}
+		details, okDetails := decodePossibleJSONPayload(candidate["details"]).([]any)
+		if !okDetails {
+			continue
+		}
+		for _, detail := range details {
+			entry, okEntry := detail.(map[string]any)
+			if !okEntry {
+				continue
+			}
+			if reason, okReason := stringValueFromAny(entry["reason"]); okReason &&
+				strings.EqualFold(strings.TrimSpace(reason), "MODEL_CAPACITY_EXHAUSTED") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // normalizeCredentialHTTPStatus prefers an explicit status_code carried by the body, which some

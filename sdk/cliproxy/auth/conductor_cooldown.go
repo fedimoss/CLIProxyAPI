@@ -1014,6 +1014,15 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 			}
 		}
 
+		// Health tracks how this credential behaves over time and biases selection; it never
+		// gates routing on its own (cooldowns and status do that). A shared upstream capacity
+		// shortage is excluded because it says nothing about this credential.
+		if result.Success {
+			auth.recordAuthHealthSuccess(now)
+		} else if !isNonPenalizingResultError(result.Error) {
+			auth.recordAuthHealthFailure(authHealthFailureKindForError(result.Error), now)
+		}
+
 		m.storeAuthLocked(auth)
 		if !shouldUnregisterClient {
 			_ = m.persist(ctx, auth)
