@@ -120,7 +120,10 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 	h.mu.Lock()
 	host := h.pluginHost
 	h.mu.Unlock()
-	quota := authFileQuotaContext{v8: c.GetBool(ConfigV8ContextKey)}
+	quota := authFileQuotaContext{
+		v8:       c.GetBool(ConfigV8ContextKey),
+		dbBacked: h.shouldImportAuthUploadToDB(),
+	}
 	if host != nil {
 		quota.pluginIDs = host.QuotaProviderPluginIDs(c.Request.Context())
 	}
@@ -130,7 +133,7 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 	if pagination.enabled {
 		matching := make([]*coreauth.Auth, 0, len(auths))
 		for _, auth := range auths {
-			if !matchesAuthFileLookup(auth, nameFilter, authIndexFilter) || !isAuthFileListable(auth) {
+			if !matchesAuthFileLookup(auth, nameFilter, authIndexFilter) || !isAuthFileListable(auth, quota.dbBacked) {
 				continue
 			}
 			matching = append(matching, auth)
@@ -273,7 +276,7 @@ func authRecordExistsInDB(path string) bool {
 	return errQuery == nil && tempRecord.ID != ""
 }
 
-func isAuthFileListable(auth *coreauth.Auth) bool {
+func isAuthFileListable(auth *coreauth.Auth, dbBacked bool) bool {
 	if auth == nil {
 		return false
 	}
@@ -286,6 +289,9 @@ func isAuthFileListable(auth *coreauth.Auth) bool {
 		return runtimeOnly
 	}
 	if _, errStat := os.Stat(path); os.IsNotExist(errStat) {
+		if dbBacked {
+			return true
+		}
 		// File mode removed the file; fall back to the DB record before hiding.
 		if authRecordExistsInDB(path) {
 			return true
@@ -519,6 +525,9 @@ type authFileQuotaContext struct {
 	pluginIDs map[string]string
 	// v8 hides declarative quota_probe support because v8 only serves plugin quota routes.
 	v8 bool
+	// dbBacked means the auth records come from the database store, so the
+	// path is an opaque row ID and must not be stat'ed or re-queried per row.
+	dbBacked bool
 }
 
 // managementDBStatus returns the internal DB status of the auth without remapping.
@@ -804,7 +813,10 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		entry["path"] = path
 		entry["source"] = "memory"
 		entry["size"] = int64(0)
-		if info, err := os.Stat(path); err == nil {
+		if quota.dbBacked {
+			// Database-backed auths are already the authoritative record; a
+			// per-row os.Stat plus existence query is an N+1 round trip.
+		} else if info, err := os.Stat(path); err == nil {
 			entry["source"] = "file"
 			entry["size"] = info.Size()
 			entry["modtime"] = info.ModTime()
