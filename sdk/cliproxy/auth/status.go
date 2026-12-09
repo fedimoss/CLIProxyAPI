@@ -50,6 +50,25 @@ func DBStatusForAuth(auth *Auth) int {
 	if auth.DBStatus != 0 {
 		return NormalizeDBStatus(auth.DBStatus)
 	}
+	if auth.Metadata != nil {
+		switch v := auth.Metadata["db_status"].(type) {
+		case int:
+			return NormalizeDBStatus(v)
+		case int64:
+			return NormalizeDBStatus(int(v))
+		case float64:
+			return NormalizeDBStatus(int(v))
+		case string:
+			switch strings.TrimSpace(v) {
+			case "2":
+				return DBStatusDisabled
+			case "3":
+				return DBStatusQuotaLimited
+			case "1":
+				return DBStatusActive
+			}
+		}
+	}
 	if auth.Disabled || auth.Status == StatusDisabled {
 		return DBStatusDisabled
 	}

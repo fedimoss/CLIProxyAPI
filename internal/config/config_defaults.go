@@ -1,16 +1,26 @@
 package config
 
+import "time"
+
 const (
-	DefaultPanelGitHubRepository                     = "https://github.com/router-for-me/Cli-Proxy-API-Management-Center"
-	DefaultPprofAddr                                 = "127.0.0.1:8316"
-	DefaultAuthDir                                   = "~/.cli-proxy-api"
-	DefaultDiscoveryServiceType                      = "_ai-gateway._tcp"
+	DefaultPanelGitHubRepository = "https://github.com/router-for-me/Cli-Proxy-API-Management-Center"
+	DefaultPprofAddr             = "127.0.0.1:8316"
+	DefaultAuthDir               = "~/.cli-proxy-api"
+	DefaultDiscoveryServiceType  = "_ai-gateway._tcp"
+	DefaultKVStorePath           = "kv.db"
+	DefaultThoughtSignatureTTL   = 7 * 24 * time.Hour
+	DefaultKVStoreSyncMode       = KVStoreSyncModeSync
+	DefaultKVStoreSyncInterval   = 5 * time.Second
+	MinKVStoreSyncInterval       = 100 * time.Millisecond
+
 	DefaultOAuthHealthProbeIntervalMinutes           = 15
-	DefaultOAuthHealthProbeMinRemainingWeeklyPercent = 90
-	// DefaultCLIUserID 用于在未显式传 cli_user_id 时，给数据库模式下的 OAuth 记录做默认关联。
+	DefaultOAuthHealthProbeMinRemainingWeeklyPercent = 10
+
+	// DefaultCLIUserID is used when an OAuth record is written in database mode
+	// without an explicit cli_user_id.
 	DefaultCLIUserID = "u_10001"
 )
 
-// DefaultOAuthHealthProbeMaxWorkers 是 OAuth 健康探测的最大并发 worker 数默认值。
-// 当配置文件中未指定 max-workers 或指定值 ≤ 0 时使用此默认值。
+// DefaultOAuthHealthProbeMaxWorkers bounds parallel OAuth health probes when the
+// configured value is missing or non-positive.
 const DefaultOAuthHealthProbeMaxWorkers = 16

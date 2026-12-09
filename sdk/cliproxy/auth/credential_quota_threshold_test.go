@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	internallogging "github.com/router-for-me/CLIProxyAPI/v7/internal/logging"
+	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 )
 
 func TestWeeklyRemainingPercentFromSignals(t *testing.T) {
@@ -86,13 +86,13 @@ func TestPassiveQuotaVerdict(t *testing.T) {
 	}{
 		{
 			name:    "codex below the default floor is parked",
-			auth:    &Auth{ID: "a", Provider: "codex", Quota: QuotaState{Signals: map[string]string{"X-Codex-Primary-Used-Percent": "25"}}},
+			auth:    &Auth{ID: "a", Provider: "codex", Quota: QuotaState{Signals: map[string]string{"X-Codex-Primary-Used-Percent": "95"}}},
 			wantOK:  true,
-			wantPct: "75",
+			wantPct: "5",
 		},
 		{
 			name:   "codex above the floor keeps serving",
-			auth:   &Auth{ID: "b", Provider: "codex", Quota: QuotaState{Signals: map[string]string{"X-Codex-Primary-Used-Percent": "5"}}},
+			auth:   &Auth{ID: "b", Provider: "codex", Quota: QuotaState{Signals: map[string]string{"X-Codex-Primary-Used-Percent": "1"}}},
 			wantOK: false,
 		},
 		{

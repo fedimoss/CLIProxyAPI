@@ -2,30 +2,40 @@ package auth
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	internalconfig "github.com/router-for-me/CLIProxyAPI/v7/internal/config"
-	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executor"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+	"golang.org/x/sync/semaphore"
 )
 
-// ProviderExecutor 定义 Manager 执行提供商调用所需的契约接口。
+// ProviderExecutor defines the contract required by Manager to execute provider calls.
 type ProviderExecutor interface {
-	// Identifier 返回此执行器处理的提供商标识键。
+	// Identifier returns the provider key handled by this executor.
 	Identifier() string
-	// Execute 处理非流式执行并返回提供商响应数据。
+	// Execute handles non-streaming execution and returns the provider response payload.
 	Execute(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error)
-	// ExecuteStream 处理流式执行并返回包含上游响应头和提供商数据块通道的 StreamResult。
+	// ExecuteStream handles streaming execution and returns a StreamResult containing
+	// upstream headers and a channel of provider chunks.
 	ExecuteStream(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error)
-	// Refresh 尝试刷新提供商凭证并返回更新后的认证状态。
+	// Refresh attempts to refresh provider credentials and returns the updated auth state.
 	Refresh(ctx context.Context, auth *Auth) (*Auth, error)
-	// CountTokens 返回给定请求的令牌数量。
+	// CountTokens returns the token count for the given request.
 	CountTokens(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error)
-	// HttpRequest 向给定的 HTTP 请求注入提供商凭证并执行请求。调用者在响应非空时必须关闭响应体。
+	// HttpRequest injects provider credentials into the supplied HTTP request and executes it.
+	// Callers must close the response body when non-nil.
 	HttpRequest(ctx context.Context, auth *Auth, req *http.Request) (*http.Response, error)
+}
+
+// APIKeyConfigExecutor provides an execution-local view without OAuth-only
+// configuration. The registered executor and its shared session state stay intact.
+type APIKeyConfigExecutor interface {
+	ForAPIKey() ProviderExecutor
 }
 
 // RequestAuthPreparer lets an executor update missing auth metadata immediately
@@ -35,52 +45,59 @@ type RequestAuthPreparer interface {
 	PrepareRequestAuth(ctx context.Context, auth *Auth) (*Auth, error)
 }
 
-// ExecutionSessionCloser allows executors to release per-session runtime resources.
+// HomePluginRequestAuthPreparer lets a credential provider also prepare auth
+// that a Home-selected plugin will consume without running the provider executor.
+type HomePluginRequestAuthPreparer interface {
+	RequestAuthPreparer
+	ShouldPrepareHomePluginRequestAuth(auth *Auth) bool
+}
 
+// ExecutionSessionCloser allows executors to release per-session runtime resources.
 type ExecutionSessionCloser interface {
 	CloseExecutionSession(sessionID string)
 }
 
-const (
-	homeAuthCountMetadataKey = "__cliproxy_home_auth_count"
-	// CloseAllExecutionSessionsID asks an executor to release all active execution sessions.
-	// Executors that do not support this marker may ignore it.
-
-	CloseAllExecutionSessionsID = "__all_execution_sessions__"
-)
-
-// RefreshEvaluator 允许运行时状态覆盖刷新决策。
-type RefreshEvaluator interface {
-	ShouldRefresh(now time.Time, auth *Auth) bool
+// ExecutionSessionSharer reports whether a replaced executor shares its execution
+// session store with the replacement executor so active sessions stay open.
+type ExecutionSessionSharer interface {
+	SharesExecutionSessionsWith(other ProviderExecutor) bool
 }
 
-const (
-	refreshCheckInterval                     = 10 * time.Minute // 无任何刷新信息时的最后兜底
-	refreshMaxConcurrency                    = 16
-	refreshPendingBackoff                    = time.Minute
-	refreshFailureBackoff                    = 5 * time.Minute
-	refreshIneffectiveBackoff = 30 * time.Second
-	healthProbeTimeout        = 15 * time.Second
-	healthProbeMaxGap         = 2 * time.Minute
-	quotaBackoffBase          = time.Second
-	quotaBackoffMax           = 30 * time.Minute
-	codexHealthProbeUserAgent = "codex_cli_rs/0.76.0 (Debian 13.0.0; x86_64) WindowsTerminal"
-	healthProbePersistTimeout = 5 * time.Second
-)
+// ExecutorUnwrapper exposes the underlying executor for wrappers so reuse and
+// session-lifecycle decisions can consult the service-owned executor even when
+// a wrapper hides its concrete type. Wrappers should return their immediate
+// inner executor; the manager follows the chain.
+type ExecutorUnwrapper interface {
+	Unwrap() ProviderExecutor
+}
 
-// Result 捕获执行结果，用于调整认证状态。
+// AuthExecutionSessionCloser allows executors to release execution sessions
+// associated with a removed credential without tearing down other credentials' sessions.
+type AuthExecutionSessionCloser interface {
+	CloseAuthExecutionSessions(authID string)
+}
+
+// Result captures execution outcome used to adjust auth state.
 type Result struct {
-	// AuthID 引用产生此结果的认证条目。
+	// AuthID references the auth that produced this result.
 	AuthID string
-	// Provider 为方便触发钩子而复制的提供商标识。
+	// Provider is copied for convenience when emitting hooks.
 	Provider string
-	// Model 是请求中使用的上游模型标识符。
+	// Model is the upstream model identifier used for the request.
 	Model string
 	// RouteModel is the requested logical route model before alias resolution.
 	RouteModel string
 	// Success marks whether the execution succeeded.
 	Success bool
-	// RetryAfter 携带提供商提供的重试提示（如 429 retryDelay）。
+	// CompletedResponse reports that the upstream execution produced a completed
+	// generation response (as opposed to an incomplete stream or non-generation call).
+	CompletedResponse bool
+	// OperatorVerify marks the result of an operator-triggered, account-pinned
+	// VerifyInference probe. A completed response from such a probe is direct
+	// evidence that the credential can serve again, so it may release an active
+	// credential_quota cooldown that ordinary client traffic must leave in place.
+	OperatorVerify bool
+	// RetryAfter carries a provider supplied retry hint (e.g. 429 retryDelay).
 	RetryAfter *time.Duration
 	// CredentialScope indicates that the failure affects the whole credential across models (e.g. Anthropic 5h/7d unified limits).
 	CredentialScope bool
@@ -92,14 +109,34 @@ type Result struct {
 	// observed watermark. Count-tokens requests reuse the credential but are not
 	// generation traffic; their response headers are not a generation snapshot.
 	SkipQuotaObservation bool
+	// stateOnly applies credential state transitions (such as disabling an auth
+	// on a late confirmed TOS_VIOLATION or revoked OAuth grant after post-terminal
+	// success reconciliation) without counting a second upstream execution or
+	// emitting a duplicate OnResult hook.
+	stateOnly bool
+	// AccessToken captures the active access token under which the request was executed.
+	AccessToken string
+	// RefreshToken captures the refresh credential associated with the request,
+	// used to distinguish a same-account OAuth token rotation from a genuine
+	// credential replacement when evaluating result staleness.
+	RefreshToken string
+	// CredentialVersion captures the credential version under which the request was executed.
+	CredentialVersion uint64
+	// RegistrationEpoch captures the registration epoch under which the request was executed.
+	RegistrationEpoch uint64
+	// ExecutionSeq is the manager-local monotonic sequence assigned when the
+	// execution was dispatched upstream. It orders in-flight executions so a
+	// success dispatched before a cooldown was recorded cannot clear that
+	// cooldown. Zero means unknown (direct MarkResult callers) and is exempt
+	// from the ordering guard.
+	ExecutionSeq uint64
 }
 
-// Selector 为执行选择一个认证候选者。
+// Selector chooses an auth candidate for execution.
 type Selector interface {
 	Pick(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth) (*Auth, error)
 }
 
-// Hook 捕获生命周期回调，用于观察认证状态变更。
 type PluginScheduler interface {
 	PickAuth(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error)
 }
@@ -110,8 +147,19 @@ type PluginSchedulerAcrossPriorities interface {
 	SchedulerWantsAcrossPriorities() bool
 }
 
+// PluginSchedulerContinuity is an optional interface implemented by schedulers
+// that evaluate bounded pre-admission and pre-output-429 continuity for Codex requests.
+type PluginSchedulerContinuity interface {
+	HasSchedulerContinuity() bool
+	EvaluateSchedulerContinuity(context.Context, pluginapi.SchedulerContinuityRequest) (pluginapi.SchedulerContinuityResponse, bool, error)
+}
+
 type pluginSchedulerState interface {
 	HasScheduler() bool
+}
+
+type pluginSchedulerPriorityPool interface {
+	SchedulerWantsAllPriorityCandidates() bool
 }
 
 // StoppableSelector is an optional interface for selectors that hold resources.
@@ -123,24 +171,24 @@ type StoppableSelector interface {
 
 // Hook captures lifecycle callbacks for observing auth changes.
 type Hook interface {
-	// OnAuthRegistered 在新认证注册时触发。
+	// OnAuthRegistered fires when a new auth is registered.
 	OnAuthRegistered(ctx context.Context, auth *Auth)
-	// OnAuthUpdated 在已有认证状态变更时触发。
+	// OnAuthUpdated fires when an existing auth changes state.
 	OnAuthUpdated(ctx context.Context, auth *Auth)
-	// OnResult 在记录执行结果时触发。
+	// OnResult fires when execution result is recorded.
 	OnResult(ctx context.Context, result Result)
 }
 
-// NoopHook 提供可选的钩子默认实现。
+// NoopHook provides optional hook defaults.
 type NoopHook struct{}
 
-// OnAuthRegistered 实现 Hook 接口。
+// OnAuthRegistered implements Hook.
 func (NoopHook) OnAuthRegistered(context.Context, *Auth) {}
 
-// OnAuthUpdated 实现 Hook 接口。
+// OnAuthUpdated implements Hook.
 func (NoopHook) OnAuthUpdated(context.Context, *Auth) {}
 
-// OnResult 实现 Hook 接口。
+// OnResult implements Hook.
 func (NoopHook) OnResult(context.Context, Result) {}
 
 // ResultPolicy allows inspecting and mutating an execution result before in-memory quota mutations,
@@ -164,25 +212,39 @@ type resultPolicyHolder struct {
 
 // Manager orchestrates auth lifecycle, selection, execution, and persistence.
 type Manager struct {
+	lazyAntigravityCatalog    func(context.Context, string)
+	inFlightTracker           *inFlightTracker
 	store                     Store
 	cooldownStore             CooldownStateStore
 	pendingCooldownStateStore CooldownStateStore
 	executors                 map[string]ProviderExecutor
+	executorRevisions         map[string]uint64
 	selector                  Selector
-	hook                      Hook
+	hook                      *hookChain
 	resultPolicy              atomic.Pointer[resultPolicyHolder]
 	mu                        sync.RWMutex
 	selectorMu                sync.Mutex
 	configCooldownMu          sync.Mutex
-	auths                     map[string]*Auth
-	// inactiveAuths keeps non-routable auth snapshots so their state remains queryable.
-	inactiveAuths map[string]*Auth
-	authEpochs    map[string]uint64
-	scheduler     *authScheduler
+	syncSchedulerMu           sync.Mutex
+	// executionSeq stamps upstream dispatches with a monotonic sequence used
+	// to reject cooldown clears from executions dispatched before the cooldown.
+	executionSeq                atomic.Uint64
+	structuralEpoch             atomic.Uint64
+	syncedVersion               atomic.Uint64
+	antigravitySuppressionOwner atomic.Uint64
+	auths                       map[string]*Auth
+	authEpochs                  map[string]uint64
+	authChangeWatchers          map[string]map[chan struct{}]struct{}
+	scheduler                   *authScheduler
 	// pluginScheduler runs outside m.mu before falling back to native selection.
-	pluginScheduler PluginScheduler
-	// homeRuntimeAuths caches auths returned by Home so websocket sessions can
-	// reuse an established upstream credential without dispatching every turn.
+	pluginScheduler     PluginScheduler
+	homePluginExecutors HomePluginExecutorResolver
+	// continuityClock overrides time.Now and timer waiting in unit tests.
+	continuityClock continuityClock
+	// beforeApplyRegistryProjectionsHook lets tests deterministically interleave
+	// registry updates or credential replacement right before projection commit.
+	beforeApplyRegistryProjectionsHook func(authID string, regEpoch uint64, retry int)
+	// homeRuntimeAuths retains legacy session auth lookups for non-execution callers.
 	homeRuntimeAuths map[string]map[string]*Auth
 	// homeRuntimeAuthOwners prevents a stale selection from clearing a replacement auth.
 	homeRuntimeAuthOwners map[string]map[string]*HomeDispatchSelection
@@ -191,53 +253,67 @@ type Manager struct {
 	homeSessionLocks      sync.Map
 	homeSessionAliases    homeSessionAliasCache
 	// providerOffsets tracks per-model provider rotation state for multi-provider routing.
-
 	providerOffsets             map[string]int
 	homeDispatchBundle          atomic.Pointer[HomeDispatchBundle]
 	homeInFlightPublisherConfig atomic.Pointer[HomeInFlightPublisherConfig]
 
-	// Retry 控制请求重试行为。
+	// Retry controls request retry behavior.
 	requestRetry        atomic.Int32
 	maxRetryCredentials atomic.Int32
 	maxRetryInterval    atomic.Int64
 
-	// oauthModelAlias 存储全局 OAuth 模型别名映射（别名 -> 上游名称），按键值通道索引。
+	// oauthModelAlias stores global OAuth model alias mappings (alias -> upstream name) keyed by channel.
 	oauthModelAlias atomic.Value
-
-	// apiKeyModelAlias 缓存 API 密钥认证已解析的模型别名映射。
-	// 以 auth.ID 为键，值为 alias(小写) -> 上游模型（包含后缀）。
-	apiKeyModelAlias atomic.Value
 
 	// apiKeyModelRouting atomically publishes per-auth aliases and configured capabilities.
 	apiKeyModelRouting atomic.Value
 
-	// modelPoolOffsets 跟踪每个认证的别名池轮转状态。
-	modelPoolOffsets map[string]int
+	// modelPoolOffsets tracks per-auth alias pool rotation state keyed by auth ID and pool key.
+	modelPoolOffsets map[string]map[string]int
 
-	// runtimeConfig 存储最新的应用配置，用于请求时决策。
-	// 在 NewManager 中初始化；首次 Store() 之前不可调用 Load()。
+	// runtimeConfig stores the latest application config for request-time decisions.
+	// It is initialized in NewManager; never Load() before first Store().
 	runtimeConfig atomic.Value
 
-	// 由宿主注入的可选 HTTP RoundTripper 提供器。
+	// Optional HTTP RoundTripper provider injected by host.
 	rtProvider RoundTripperProvider
 
 	// Auto refresh state
-	refreshCancel   context.CancelFunc
-	refreshLoop     *authAutoRefreshLoop
+	refreshCancel context.CancelFunc
+	refreshLoop   *authAutoRefreshLoop
+	// healthSemaphore bounds concurrent OAuth health probes.
 	healthSemaphore atomic.Value
-	// probeMu guards probeStates, which tracks the credential-probe schedule and backoff.
+	// healthProbeCancel stops the periodic local health-probe loop.
+	healthProbeCancel context.CancelFunc
+	// probeMu guards probeStates, which tracks probe scheduling and backoff.
 	probeMu     sync.Mutex
 	probeStates map[string]*credentialProbeState
+	// refreshJobs retains queued and running jobs across loop restarts under m.mu.
+	refreshJobs map[string]*authRefreshJob
+	// autoRefreshInFlight counts auto-refresh workers still refreshing or persisting under m.mu.
+	autoRefreshInFlight int
+	autoRefreshIdleCh   chan struct{}
 
-	requestPrepareLocks sync.Map
-	// refreshLocks serializes credential refresh per auth ID so concurrent
-	// 401 recoveries and auto-refresh workers do not race the same refresh_token.
+	// refreshLocks serializes credential refresh and request-auth preparation
+	// per auth ID so concurrent refreshes, 401 recoveries, and preparations do
+	// not race the same credential.
 	refreshLocks sync.Map
+	// homePrepareMu guards homePrepareFlights for coalescing concurrent Home
+	// snapshot preparations without reading or mutating local auth state.
+	homePrepareMu      sync.Mutex
+	homePrepareFlights map[string]*homeAuthPrepareFlight
 	// persistLocks serializes disk persistence per auth ID and guards against out-of-order writes.
 	persistLocks sync.Map
+	// authMutationLocks coordinate credential mutations without blocking unrelated readers.
+	authMutationLocks      sync.Map
+	metadataPersistCancels sync.Map
+	metadataSaveGate       sync.Map
+	// authLoadGate allows concurrent credential transactions, but excludes whole-store reloads.
+	// Mutations acquire one permit; Load acquires all permits before reading the store.
+	authLoadGate *semaphore.Weighted
 }
 
-// NewManager 使用可选的自定义选择器和钩子构造管理器。
+// NewManager constructs a manager with optional custom selector and hook.
 func NewManager(store Store, selector Selector, hook Hook) *Manager {
 	if selector == nil {
 		selector = &RoundRobinSelector{}
@@ -246,27 +322,27 @@ func NewManager(store Store, selector Selector, hook Hook) *Manager {
 		hook = NoopHook{}
 	}
 	manager := &Manager{
+		inFlightTracker:       newInFlightTracker(),
 		store:                 store,
+		authLoadGate:          semaphore.NewWeighted(math.MaxInt64),
 		executors:             make(map[string]ProviderExecutor),
+		executorRevisions:     make(map[string]uint64),
 		selector:              selector,
-		hook:                  hook,
+		hook:                  &hookChain{primary: hook},
 		auths:                 make(map[string]*Auth),
-		inactiveAuths:         make(map[string]*Auth),
 		authEpochs:            make(map[string]uint64),
 		homeRuntimeAuths:      make(map[string]map[string]*Auth),
 		homeRuntimeAuthOwners: make(map[string]map[string]*HomeDispatchSelection),
 		homeSessionSelections: make(map[string]map[homeSessionSelectionKey]*HomeDispatchSelection),
+		homePrepareFlights:    make(map[string]*homeAuthPrepareFlight),
 		providerOffsets:       make(map[string]int),
-		modelPoolOffsets:      make(map[string]int),
-		healthSemaphore: func() atomic.Value {
-			v := atomic.Value{}
-			v.Store(make(chan struct{}, internalconfig.DefaultOAuthHealthProbeMaxWorkers))
-			return v
-		}(),
+		modelPoolOffsets:      make(map[string]map[string]int),
+		probeStates:           make(map[string]*credentialProbeState),
 	}
-	// atomic.Value 要求初始值非 nil。
+	manager.antigravitySuppressionOwner.Store(NextAntigravitySuppressionOwnerID())
+	manager.healthSemaphore.Store(make(chan struct{}, internalconfig.DefaultOAuthHealthProbeMaxWorkers))
+	// atomic.Value requires non-nil initial value.
 	manager.runtimeConfig.Store(&internalconfig.Config{})
-	manager.apiKeyModelAlias.Store(apiKeyModelAliasTable(nil))
 	manager.apiKeyModelRouting.Store(&apiKeyModelRoutingSnapshot{config: &internalconfig.Config{}})
 	defaultInFlightConfig, errInFlightConfig := HomeInFlightPublisherConfigFromConfig(internalconfig.DefaultCredentialInFlightConfig())
 	if errInFlightConfig == nil {
@@ -276,39 +352,20 @@ func NewManager(store Store, selector Selector, hook Hook) *Manager {
 	return manager
 }
 
-func (m *Manager) setHealthProbeWorkers(workers int) {
+// AntigravitySuppressionOwnerID returns the stable non-zero owner identifier
+// used to scope Antigravity AICode metadata suppression entries for this manager.
+func (m *Manager) AntigravitySuppressionOwnerID() uint64 {
 	if m == nil {
-		return
+		return 0
 	}
-	if workers <= 0 {
-		workers = internalconfig.DefaultOAuthHealthProbeMaxWorkers
+	if id := m.antigravitySuppressionOwner.Load(); id != 0 {
+		return id
 	}
-	m.healthSemaphore.Store(make(chan struct{}, workers))
-}
-
-func (m *Manager) oauthHealthProbeMinRemainingWeeklyPercent() int {
-	if m == nil {
-		return internalconfig.DefaultOAuthHealthProbeMinRemainingWeeklyPercent
+	candidate := NextAntigravitySuppressionOwnerID()
+	if m.antigravitySuppressionOwner.CompareAndSwap(0, candidate) {
+		return candidate
 	}
-	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
-	if cfg == nil {
-		return internalconfig.DefaultOAuthHealthProbeMinRemainingWeeklyPercent
-	}
-	return cfg.OAuthHealthProbeMinRemainingWeeklyPercent()
-}
-
-// HomeEnabled reports whether the home control plane integration is enabled in the runtime config.
-func (m *Manager) HomeEnabled() bool {
-	if m == nil {
-		return false
-	}
-	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
-	return cfg != nil && cfg.Home.Enabled
-}
-
-// RoundTripperProvider 定义了每个认证的 HTTP 传输层的最小提供器接口。
-type RoundTripperProvider interface {
-	RoundTripperFor(auth *Auth) http.RoundTripper
+	return m.antigravitySuppressionOwner.Load()
 }
 
 // SetResultPolicy sets an execution result policy invoked before in-memory quota mutations and persistence.

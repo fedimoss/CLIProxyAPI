@@ -6,7 +6,7 @@ import (
 
 	"gitee.com/chunanyong/zorm"
 	"github.com/gin-gonic/gin"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/entity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/entity"
 )
 
 // ListUsers 鑾峰彇鐢ㄦ埛鍒楄〃

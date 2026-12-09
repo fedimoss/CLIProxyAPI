@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"gitee.com/chunanyong/zorm"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/clioauth"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/entity"
-	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clioauth"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/entity"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/tidwall/gjson"
 )
 
@@ -189,7 +189,7 @@ func (s *DBTokenStore) rowToAuth(item entity.CLIOauth) (*cliproxyauth.Auth, erro
 	}
 	if dbStatus == cliproxyauth.DBStatusQuotaLimited {
 		auth.Quota.Exceeded = true
-		auth.Quota.Reason = "quota"
+		auth.Quota.Reason = "credential_quota"
 	}
 	if disabled && strings.TrimSpace(item.ErrorReason) != "" {
 		auth.LastError = &cliproxyauth.Error{

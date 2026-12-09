@@ -1,7 +1,7 @@
 package cliproxy
 
 import (
-	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"io"
 	"net/http"
 	"net/http/httptest"

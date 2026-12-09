@@ -180,7 +180,7 @@ func TestMarkResult_SuccessKeepsAnActiveQuotaObservation(t *testing.T) {
 
 	resetAt := time.Now().Add(4 * time.Hour)
 	manager.ApplyModelQuotaObservations(context.Background(), auth.ID, []ModelQuotaObservation{
-		{ModelID: "gemini-3-flash", RemainingFraction: 0.26, ResetAt: resetAt},
+		{ModelID: "gemini-3-flash", RemainingFraction: 0.05, ResetAt: resetAt},
 	})
 
 	// A request for that model completes (it can still be served by another credential, or was

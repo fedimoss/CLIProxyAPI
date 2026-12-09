@@ -11,9 +11,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	internalconfig "github.com/router-for-me/CLIProxyAPI/v7/internal/config"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
-	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executor"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 const requestScopedNotFoundMessage = "Item with id 'rs_0b5f3eb6f51f175c0169ca74e4a85881998539920821603a74' not found. Items are not persisted when `store` is set to false. Try again with `store` set to true, or remove this item from your input."
@@ -436,6 +436,7 @@ type authFallbackExecutor struct {
 	streamFirstErrors map[string]error
 	streamTailErrors  map[string]error
 	countTokenErrors  map[string]error
+	onCountTokens     func(auth *Auth)
 }
 
 func (e *authFallbackExecutor) Identifier() string {
@@ -481,7 +482,11 @@ func (e *authFallbackExecutor) Refresh(_ context.Context, auth *Auth) (*Auth, er
 func (e *authFallbackExecutor) CountTokens(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 	e.mu.Lock()
 	err := e.countTokenErrors[auth.ID]
+	onCount := e.onCountTokens
 	e.mu.Unlock()
+	if onCount != nil {
+		onCount(auth)
+	}
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
@@ -1453,6 +1458,10 @@ func TestManager_RequestScopedErrorStopsCredentialFallbackWithoutSuspendingAuth(
 		HTTPStatus: http.StatusBadGateway,
 		Message:    `{"error":{"type":"invalid_request","code":"cyber_policy","message":"This content was flagged for possible cybersecurity risk."}}`,
 	}
+	bioPolicyErr := &Error{
+		HTTPStatus: http.StatusBadGateway,
+		Message:    `{"error":{"code":"bio_policy","message":"This content was flagged for possible biological risk.","param":null,"type":"invalid_request"},"sequence_number":7}`,
+	}
 	// A frame/payload that exceeds the upstream size limit fails identically on
 	// every credential, so it must not rotate or punish the pool.
 	tooLargeErr := &Error{
@@ -1497,6 +1506,7 @@ func TestManager_RequestScopedErrorStopsCredentialFallbackWithoutSuspendingAuth(
 		{name: "non-streaming bad request", err: badRequestErr, wantStatus: http.StatusBadRequest},
 		{name: "streaming bad request", stream: true, err: badRequestErr, wantStatus: http.StatusBadRequest},
 		{name: "streaming cyber policy", provider: "codex", stream: true, err: cyberPolicyErr, wantStatus: http.StatusBadGateway},
+		{name: "streaming bio policy", provider: "codex", stream: true, err: bioPolicyErr, wantStatus: http.StatusBadGateway},
 		{name: "non-streaming message too big", provider: "codex", err: tooLargeErr, wantStatus: http.StatusRequestEntityTooLarge},
 		{name: "streaming message too big", provider: "codex", stream: true, err: tooLargeErr, wantStatus: http.StatusRequestEntityTooLarge},
 		{name: "non-streaming plain bad request", err: plainBadRequestErr, wantStatus: http.StatusBadRequest},
@@ -1698,6 +1708,112 @@ func TestManager_DeepSeekInsufficientBalanceRotatesCredentialAndRebindsSession(t
 	}
 	if state.NextRetryAfter.Before(beforeExecute.Add(29 * time.Minute)) {
 		t.Fatalf("cooldown expires at %v, want approximately 30 minutes", state.NextRetryAfter)
+	}
+}
+
+func TestManager_AnthropicCreditBalanceTooLowRotatesCredentialAndRebindsSession(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	m.SetRetryConfig(2, 30*time.Second, 0)
+	affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		TTL:      time.Hour,
+	})
+	defer affinity.Stop()
+	m.SetSelector(affinity)
+
+	const provider = "claude"
+	const model = "claude-sonnet-4-6"
+	const creditBalanceLowBody = `{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}`
+
+	executor := &authFallbackExecutor{
+		id: provider,
+		executeErrors: map[string]error{
+			"aa-empty-anthropic-key": &Error{
+				HTTPStatus: http.StatusBadRequest,
+				Message:    creditBalanceLowBody,
+			},
+		},
+	}
+	m.RegisterExecutor(executor)
+
+	depletedAuth := &Auth{ID: "aa-empty-anthropic-key", Provider: provider}
+	availableAuth := &Auth{ID: "bb-claude-oauth", Provider: provider}
+
+	reg := registry.GetGlobalRegistry()
+	models := []*registry.ModelInfo{{ID: model}}
+	reg.RegisterClient(depletedAuth.ID, provider, models)
+	reg.RegisterClient(availableAuth.ID, provider, models)
+	t.Cleanup(func() {
+		reg.UnregisterClient(depletedAuth.ID)
+		reg.UnregisterClient(availableAuth.ID)
+	})
+
+	if _, errRegister := m.Register(context.Background(), depletedAuth); errRegister != nil {
+		t.Fatalf("register depleted auth: %v", errRegister)
+	}
+	if _, errRegister := m.Register(context.Background(), availableAuth); errRegister != nil {
+		t.Fatalf("register available auth: %v", errRegister)
+	}
+
+	opts := cliproxyexecutor.Options{Metadata: map[string]any{
+		cliproxyexecutor.DerivedSessionIDMetadataKey: "anthropic-credit-balance-low",
+	}}
+	beforeExecute := time.Now()
+	resp, errExecute := m.Execute(
+		context.Background(),
+		[]string{provider},
+		cliproxyexecutor.Request{Model: model},
+		opts,
+	)
+	if errExecute != nil {
+		t.Fatalf("expected fallback to the next credential, got error: %v", errExecute)
+	}
+	if got := string(resp.Payload); got != availableAuth.ID {
+		t.Fatalf("served by %q, want %q", got, availableAuth.ID)
+	}
+
+	resp, errExecute = m.Execute(
+		context.Background(),
+		[]string{provider},
+		cliproxyexecutor.Request{Model: model},
+		opts,
+	)
+	if errExecute != nil {
+		t.Fatalf("expected rebound session to use the next credential, got error: %v", errExecute)
+	}
+	if got := string(resp.Payload); got != availableAuth.ID {
+		t.Fatalf("rebound session served by %q, want %q", got, availableAuth.ID)
+	}
+	wantCalls := []string{depletedAuth.ID, availableAuth.ID, availableAuth.ID}
+	if calls := executor.ExecuteCalls(); !slices.Equal(calls, wantCalls) {
+		t.Fatalf("credential calls = %v, want %v", calls, wantCalls)
+	}
+
+	updatedDepleted, ok := m.GetByID(depletedAuth.ID)
+	if !ok || updatedDepleted == nil {
+		t.Fatal("expected depleted auth to remain registered")
+	}
+	state := updatedDepleted.ModelStates[model]
+	if state == nil {
+		t.Fatal("expected the depleted credential to be cooled down for the model")
+	}
+	if !state.Unavailable {
+		t.Fatal("expected the depleted credential to be unavailable for the model")
+	}
+	if state.NextRetryAfter.Before(beforeExecute.Add(29 * time.Minute)) {
+		t.Fatalf("cooldown expires at %v, want approximately 30 minutes", state.NextRetryAfter)
+	}
+
+	authLevel := &Auth{ID: "cc-auth-level-credit-low", Provider: provider}
+	applyAuthFailureState(authLevel, &Error{
+		HTTPStatus: http.StatusBadRequest,
+		Message:    creditBalanceLowBody,
+	}, nil, beforeExecute, false)
+	if authLevel.StatusMessage != "payment_required" {
+		t.Fatalf("auth StatusMessage = %q, want %q", authLevel.StatusMessage, "payment_required")
+	}
+	if authLevel.NextRetryAfter.Before(beforeExecute.Add(29 * time.Minute)) {
+		t.Fatalf("auth cooldown expires at %v, want approximately 30 minutes", authLevel.NextRetryAfter)
 	}
 }
 
@@ -1961,6 +2077,108 @@ func TestManager_ExecuteCount_GenericRouteNotFoundDoesNotSuspendModel(t *testing
 	}
 }
 
+func TestManager_ExecuteCount_NotImplementedDoesNotSuspendModelOrExtendCooldown(t *testing.T) {
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+
+	hook := &resultCaptureHook{}
+	m := NewManager(nil, nil, hook)
+	executor := &authFallbackExecutor{
+		id: "kiro",
+		countTokenErrors: map[string]error{
+			"kiro-count-501-auth": &Error{
+				Code:       "not_implemented",
+				HTTPStatus: http.StatusNotImplemented,
+				Message:    "count-tokens/http-request are not implemented yet",
+			},
+		},
+	}
+	m.RegisterExecutor(executor)
+
+	model := "claude-opus-5.5"
+	auth := &Auth{ID: "kiro-count-501-auth", Provider: "kiro"}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+
+	if _, errRegister := m.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		if _, errCount := m.ExecuteCount(context.Background(), []string{"kiro"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}); errCount == nil {
+			t.Fatalf("attempt %d: expected count_tokens 501 error", attempt)
+		}
+	}
+
+	updated, ok := m.GetByID(auth.ID)
+	if !ok || updated == nil {
+		t.Fatal("expected auth to remain registered")
+	}
+	if updated.Failed != 2 {
+		t.Fatalf("failed request count = %d, want 2", updated.Failed)
+	}
+	results := hook.Results()
+	if len(results) != 2 || results[0].Success || results[0].Error == nil || results[0].Error.HTTPStatus != http.StatusNotImplemented || results[0].Error.Code != "not_implemented" {
+		t.Fatalf("recorded results = %#v, want two failed 501 not_implemented results", results)
+	}
+	if updated.Unavailable {
+		t.Fatal("expected count_tokens 501 to keep auth available")
+	}
+	if state := updated.ModelStates[model]; state != nil {
+		t.Fatalf("expected count_tokens 501 to avoid model cooldown state, got %#v", state)
+	}
+	if count := reg.GetModelCount(model); count != 1 {
+		t.Fatalf("available model count = %d, want 1", count)
+	}
+
+	resp, errExecute := m.Execute(context.Background(), []string{"kiro"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+	if errExecute != nil {
+		t.Fatalf("execute after count_tokens 501: %v", errExecute)
+	}
+	if string(resp.Payload) != auth.ID {
+		t.Fatalf("execute payload = %q, want %q", string(resp.Payload), auth.ID)
+	}
+
+	// Simulate a short inference cooldown landing while an ExecuteCount 501 is in flight,
+	// and verify ExecuteCount does not extend the 5s inference cooldown to 1m.
+	var deadlineBefore time.Time
+	executor.mu.Lock()
+	executor.onCountTokens = func(selected *Auth) {
+		shortRetry := 5 * time.Second
+		m.MarkResult(context.Background(), Result{
+			AuthID:     selected.ID,
+			Provider:   selected.Provider,
+			Model:      model,
+			RouteModel: model,
+			Success:    false,
+			RetryAfter: &shortRetry,
+			Error: &Error{
+				HTTPStatus: http.StatusInternalServerError,
+				Message:    "upstream 500",
+			},
+		})
+		cooledBefore, _ := m.GetByID(selected.ID)
+		if cooledBefore != nil && cooledBefore.ModelStates[model] != nil {
+			deadlineBefore = cooledBefore.ModelStates[model].NextRetryAfter
+		}
+	}
+	executor.mu.Unlock()
+
+	if _, errCount := m.ExecuteCount(context.Background(), []string{"kiro"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}); errCount == nil {
+		t.Fatal("expected count_tokens 501 error during active cooldown check")
+	}
+	if deadlineBefore.IsZero() {
+		t.Fatal("expected active model cooldown deadline to be recorded")
+	}
+	cooledAfter, _ := m.GetByID(auth.ID)
+	stateAfter := cooledAfter.ModelStates[model]
+	if stateAfter == nil || !stateAfter.NextRetryAfter.Equal(deadlineBefore) {
+		t.Fatalf("count_tokens 501 modified existing inference cooldown deadline: got %v, want %v", stateAfter, deadlineBefore)
+	}
+}
+
 func TestManager_ExecuteCount_ExplicitModelNotFoundSuspendsModel(t *testing.T) {
 	previous := quotaCooldownDisabled.Load()
 	quotaCooldownDisabled.Store(false)
@@ -2169,6 +2387,46 @@ func TestIsCountTokensEndpointNotFoundError(t *testing.T) {
 		{
 			name: "non 404",
 			err:  &Error{HTTPStatus: http.StatusInternalServerError, Message: "404 page not found"},
+			want: false,
+		},
+		{
+			name: "501 not implemented with code",
+			err:  &Error{Code: "not_implemented", HTTPStatus: http.StatusNotImplemented, Message: "count-tokens/http-request are not implemented yet"},
+			want: true,
+		},
+		{
+			name: "plain 501 not implemented",
+			err:  &Error{HTTPStatus: http.StatusNotImplemented, Message: "501 Not Implemented"},
+			want: true,
+		},
+		{
+			name: "typed not_implemented without status",
+			err:  &Error{Code: "not_implemented", Message: "CountTokens not implemented"},
+			want: true,
+		},
+		{
+			name: "typed count_tokens_unsupported",
+			err:  &Error{Code: "count_tokens_unsupported", HTTPStatus: http.StatusNotImplemented, Message: "count_tokens endpoint is not available for Kiro"},
+			want: true,
+		},
+		{
+			name: "stdlib ErrUnsupported",
+			err:  fmt.Errorf("count_tokens: %w", errors.ErrUnsupported),
+			want: true,
+		},
+		{
+			name: "501 with explicit model_not_found code",
+			err:  &Error{Code: "model_not_found", HTTPStatus: http.StatusNotImplemented, Message: "model claude-missing was not found"},
+			want: false,
+		},
+		{
+			name: "401 unauthorized with not_implemented code",
+			err:  &Error{Code: "not_implemented", HTTPStatus: http.StatusUnauthorized, Message: "unauthorized"},
+			want: false,
+		},
+		{
+			name: "429 rate limit with not_implemented code",
+			err:  &Error{Code: "not_implemented", HTTPStatus: http.StatusTooManyRequests, Message: "rate limit"},
 			want: false,
 		},
 	}
@@ -2487,447 +2745,78 @@ func TestManager_MarkResult_RequestFaultBodyDoesNotCooldownModelOrAuth(t *testin
 	}
 }
 
-// Tests ported from the local health-probe/db-status fork.
-func TestManagerExecuteStream_AccountDeactivatedUnauthorized_AutoDisablesAuthAndFallsBack(t *testing.T) {
+func TestManager_Execute_DevinMCPConfigurationIssue403_DoesNotRetryOrCooldown(t *testing.T) {
+	prev := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(prev) })
+
 	m := NewManager(nil, nil, nil)
-	rawReason := `{"error":{"message":"Your OpenAI account has been deactivated, please check your email for more information.","type":"invalid_request_error","code":"account_deactivated"},"status":401}`
+	m.SetRetryConfig(3, 30*time.Second, 0)
+
+	mcpErr := &Error{
+		HTTPStatus: http.StatusForbidden,
+		Message:    "devin upstream error (permission_denied): Unable to process request due to an MCP configuration issue.",
+	}
 	executor := &authFallbackExecutor{
-		id: "claude",
-		streamFirstErrors: map[string]error{
-			"aa-bad-auth": &Error{
-				HTTPStatus: http.StatusUnauthorized,
-				Message:    rawReason,
-			},
-		},
-	}
-	m.RegisterExecutor(executor)
-
-	model := "claude-opus-4-6"
-	badAuth := &Auth{ID: "aa-bad-auth", Provider: "claude"}
-	goodAuth := &Auth{ID: "bb-good-auth", Provider: "claude"}
-
-	reg := registry.GetGlobalRegistry()
-	reg.RegisterClient(badAuth.ID, "claude", []*registry.ModelInfo{{ID: model}})
-	reg.RegisterClient(goodAuth.ID, "claude", []*registry.ModelInfo{{ID: model}})
-	t.Cleanup(func() {
-		reg.UnregisterClient(badAuth.ID)
-		reg.UnregisterClient(goodAuth.ID)
-	})
-
-	if _, err := m.Register(context.Background(), badAuth); err != nil {
-		t.Fatalf("register bad auth: %v", err)
-	}
-	if _, err := m.Register(context.Background(), goodAuth); err != nil {
-		t.Fatalf("register good auth: %v", err)
-	}
-
-	request := cliproxyexecutor.Request{Model: model}
-	for i := 0; i < 2; i++ {
-		streamResult, err := m.ExecuteStream(context.Background(), []string{"claude"}, request, cliproxyexecutor.Options{})
-		if err != nil {
-			t.Fatalf("execute stream %d error = %v, want success", i, err)
-		}
-		var payload []byte
-		for chunk := range streamResult.Chunks {
-			if chunk.Err != nil {
-				t.Fatalf("execute stream %d chunk error = %v, want success", i, chunk.Err)
-			}
-			payload = append(payload, chunk.Payload...)
-		}
-		if string(payload) != goodAuth.ID {
-			t.Fatalf("execute stream %d payload = %q, want %q", i, string(payload), goodAuth.ID)
-		}
-	}
-
-	got := executor.StreamCalls()
-	want := []string{badAuth.ID, goodAuth.ID, goodAuth.ID}
-	if len(got) != len(want) {
-		t.Fatalf("stream calls = %v, want %v", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("stream call %d auth = %q, want %q", i, got[i], want[i])
-		}
-	}
-
-	updatedBad, ok := m.GetByID(badAuth.ID)
-	if !ok || updatedBad == nil {
-		t.Fatalf("expected bad auth to remain registered")
-	}
-	if !updatedBad.Disabled || updatedBad.Status != StatusDisabled {
-		t.Fatalf("bad auth status = disabled:%v status:%s, want disabled auth", updatedBad.Disabled, updatedBad.Status)
-	}
-	if updatedBad.StatusMessage != rawReason {
-		t.Fatalf("status message = %q, want raw reason %q", updatedBad.StatusMessage, rawReason)
-	}
-	if updatedBad.LastError == nil || updatedBad.LastError.Message != rawReason {
-		t.Fatalf("last error = %#v, want raw reason %q", updatedBad.LastError, rawReason)
-	}
-	if models := reg.GetModelsForClient(badAuth.ID); len(models) != 0 {
-		t.Fatalf("bad auth models = %v, want empty after auto-disable", models)
-	}
-}
-
-func TestManagerExecuteStream_TokenInvalidatedUnauthorized_AutoDisablesAuthAndFallsBack(t *testing.T) {
-	m := NewManager(nil, nil, nil)
-	rawReason := `{"error":{"message":"Your authentication token has been invalidated. Please try signing in again.","type":"invalid_request_error","code":"token_invalidated"},"status":401}`
-	executor := &authFallbackExecutor{
-		id: "claude",
-		streamFirstErrors: map[string]error{
-			"aa-bad-auth": &Error{
-				HTTPStatus: http.StatusUnauthorized,
-				Message:    rawReason,
-			},
-		},
-	}
-	m.RegisterExecutor(executor)
-
-	model := "claude-opus-4-6"
-	badAuth := &Auth{ID: "aa-bad-auth", Provider: "claude"}
-	goodAuth := &Auth{ID: "bb-good-auth", Provider: "claude"}
-
-	reg := registry.GetGlobalRegistry()
-	reg.RegisterClient(badAuth.ID, "claude", []*registry.ModelInfo{{ID: model}})
-	reg.RegisterClient(goodAuth.ID, "claude", []*registry.ModelInfo{{ID: model}})
-	t.Cleanup(func() {
-		reg.UnregisterClient(badAuth.ID)
-		reg.UnregisterClient(goodAuth.ID)
-	})
-
-	if _, err := m.Register(context.Background(), badAuth); err != nil {
-		t.Fatalf("register bad auth: %v", err)
-	}
-	if _, err := m.Register(context.Background(), goodAuth); err != nil {
-		t.Fatalf("register good auth: %v", err)
-	}
-
-	request := cliproxyexecutor.Request{Model: model}
-	for i := 0; i < 2; i++ {
-		streamResult, err := m.ExecuteStream(context.Background(), []string{"claude"}, request, cliproxyexecutor.Options{})
-		if err != nil {
-			t.Fatalf("execute stream %d error = %v, want success", i, err)
-		}
-		var payload []byte
-		for chunk := range streamResult.Chunks {
-			if chunk.Err != nil {
-				t.Fatalf("execute stream %d chunk error = %v, want success", i, chunk.Err)
-			}
-			payload = append(payload, chunk.Payload...)
-		}
-		if string(payload) != goodAuth.ID {
-			t.Fatalf("execute stream %d payload = %q, want %q", i, string(payload), goodAuth.ID)
-		}
-	}
-
-	got := executor.StreamCalls()
-	want := []string{badAuth.ID, goodAuth.ID, goodAuth.ID}
-	if len(got) != len(want) {
-		t.Fatalf("stream calls = %v, want %v", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("stream call %d auth = %q, want %q", i, got[i], want[i])
-		}
-	}
-
-	updatedBad, ok := m.GetByID(badAuth.ID)
-	if !ok || updatedBad == nil {
-		t.Fatalf("expected bad auth to remain registered")
-	}
-	if !updatedBad.Disabled || updatedBad.Status != StatusDisabled {
-		t.Fatalf("bad auth status = disabled:%v status:%s, want disabled auth", updatedBad.Disabled, updatedBad.Status)
-	}
-	if updatedBad.StatusMessage != rawReason {
-		t.Fatalf("status message = %q, want raw reason %q", updatedBad.StatusMessage, rawReason)
-	}
-	if updatedBad.LastError == nil || updatedBad.LastError.Message != rawReason {
-		t.Fatalf("last error = %#v, want raw reason %q", updatedBad.LastError, rawReason)
-	}
-	if models := reg.GetModelsForClient(badAuth.ID); len(models) != 0 {
-		t.Fatalf("bad auth models = %v, want empty after auto-disable", models)
-	}
-}
-
-func TestManager_AccountDeactivatedUnauthorized_AutoDisablesAuthAndFallsBack(t *testing.T) {
-	m := NewManager(nil, nil, nil)
-	rawReason := `{"error":{"message":"Your OpenAI account has been deactivated, please check your email for more information.","type":"invalid_request_error","code":"account_deactivated"},"status":401}`
-	executor := &authFallbackExecutor{
-		id: "claude",
+		id: "devin",
 		executeErrors: map[string]error{
-			"aa-bad-auth": &Error{
-				HTTPStatus: http.StatusUnauthorized,
-				Message:    rawReason,
-			},
+			"auth-devin-1": mcpErr,
+			"auth-devin-2": mcpErr,
+		},
+		streamFirstErrors: map[string]error{
+			"auth-devin-1": mcpErr,
+			"auth-devin-2": mcpErr,
 		},
 	}
 	m.RegisterExecutor(executor)
 
-	model := "claude-opus-4-6"
-	badAuth := &Auth{ID: "aa-bad-auth", Provider: "claude"}
-	goodAuth := &Auth{ID: "bb-good-auth", Provider: "claude"}
-
+	model := "devin/claude-opus-5-5"
 	reg := registry.GetGlobalRegistry()
-	reg.RegisterClient(badAuth.ID, "claude", []*registry.ModelInfo{{ID: model}})
-	reg.RegisterClient(goodAuth.ID, "claude", []*registry.ModelInfo{{ID: model}})
-	t.Cleanup(func() {
-		reg.UnregisterClient(badAuth.ID)
-		reg.UnregisterClient(goodAuth.ID)
-	})
-
-	if _, err := m.Register(context.Background(), badAuth); err != nil {
-		t.Fatalf("register bad auth: %v", err)
-	}
-	if _, err := m.Register(context.Background(), goodAuth); err != nil {
-		t.Fatalf("register good auth: %v", err)
-	}
-
-	request := cliproxyexecutor.Request{Model: model}
-	for i := 0; i < 2; i++ {
-		resp, err := m.Execute(context.Background(), []string{"claude"}, request, cliproxyexecutor.Options{})
-		if err != nil {
-			t.Fatalf("execute %d error = %v, want success", i, err)
+	for _, id := range []string{"auth-devin-1", "auth-devin-2"} {
+		auth := &Auth{
+			ID:       id,
+			Provider: "devin",
+			Status:   StatusActive,
 		}
-		if string(resp.Payload) != goodAuth.ID {
-			t.Fatalf("execute %d payload = %q, want %q", i, string(resp.Payload), goodAuth.ID)
+		if _, errRegister := m.Register(context.Background(), auth); errRegister != nil {
+			t.Fatalf("register %s: %v", id, errRegister)
 		}
+		reg.RegisterClient(id, "devin", []*registry.ModelInfo{{ID: model}})
+		cleanupID := id
+		t.Cleanup(func() { reg.UnregisterClient(cleanupID) })
 	}
 
-	got := executor.ExecuteCalls()
-	want := []string{badAuth.ID, goodAuth.ID, goodAuth.ID}
-	if len(got) != len(want) {
-		t.Fatalf("execute calls = %v, want %v", got, want)
+	_, errExec := m.Execute(context.Background(), []string{"devin"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+	if errExec == nil {
+		t.Fatal("expected Execute error")
 	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("execute call %d auth = %q, want %q", i, got[i], want[i])
+	if statusCodeFromError(errExec) != http.StatusForbidden {
+		t.Fatalf("status = %d, want %d", statusCodeFromError(errExec), http.StatusForbidden)
+	}
+	if gotCalls := len(executor.executeCalls); gotCalls != 1 {
+		t.Fatalf("upstream execute attempts = %d (%v), want 1 (must not retry deterministic request fault)", gotCalls, executor.executeCalls)
+	}
+
+	_, errStream := m.ExecuteStream(context.Background(), []string{"devin"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+	if errStream == nil {
+		t.Fatal("expected ExecuteStream error")
+	}
+	if statusCodeFromError(errStream) != http.StatusForbidden {
+		t.Fatalf("stream status = %d, want %d", statusCodeFromError(errStream), http.StatusForbidden)
+	}
+	if gotStreamCalls := len(executor.streamCalls); gotStreamCalls != 1 {
+		t.Fatalf("upstream stream attempts = %d (%v), want 1 (must not retry deterministic request fault)", gotStreamCalls, executor.streamCalls)
+	}
+	for _, id := range []string{"auth-devin-1", "auth-devin-2"} {
+		updated, ok := m.GetByID(id)
+		if !ok || updated == nil {
+			t.Fatalf("expected %s to exist", id)
 		}
-	}
-
-	updatedBad, ok := m.GetByID(badAuth.ID)
-	if !ok || updatedBad == nil {
-		t.Fatalf("expected bad auth to remain registered")
-	}
-	if !updatedBad.Disabled || updatedBad.Status != StatusDisabled {
-		t.Fatalf("bad auth status = disabled:%v status:%s, want disabled auth", updatedBad.Disabled, updatedBad.Status)
-	}
-	if updatedBad.StatusMessage != rawReason {
-		t.Fatalf("status message = %q, want raw reason %q", updatedBad.StatusMessage, rawReason)
-	}
-	if updatedBad.LastError == nil || updatedBad.LastError.Message != rawReason {
-		t.Fatalf("last error = %#v, want raw reason %q", updatedBad.LastError, rawReason)
-	}
-	if models := reg.GetModelsForClient(badAuth.ID); len(models) != 0 {
-		t.Fatalf("bad auth models = %v, want empty after auto-disable", models)
-	}
-}
-
-func TestManager_MarkResult_UsageLimitReachedFreePlanMovesToQuotaLimitedAndUnregisters(t *testing.T) {
-	m := NewManager(nil, nil, nil)
-	auth := &Auth{
-		ID:       "auth-usage-limit-free",
-		Provider: "codex",
-	}
-	if _, errRegister := m.Register(context.Background(), auth); errRegister != nil {
-		t.Fatalf("register auth: %v", errRegister)
-	}
-
-	model := "gpt-5.3-codex"
-	reg := registry.GetGlobalRegistry()
-	reg.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
-	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
-
-	raw := `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"free","resets_at":1776924664,"eligible_promo":{"campaign_id":"plus-1-month-free","message":"To continue using Codex and get access to GPT-5.3-Codex, start a free trial of Plus today (https://chatgpt.com/explore/plus)"},"resets_in_seconds":603641}}`
-	m.MarkResult(context.Background(), Result{
-		AuthID:   auth.ID,
-		Provider: auth.Provider,
-		Model:    model,
-		Success:  false,
-		Error: &Error{
-			HTTPStatus: http.StatusTooManyRequests,
-			Message:    raw,
-		},
-	})
-
-	updated, ok := m.GetByID(auth.ID)
-	if !ok || updated == nil {
-		t.Fatalf("expected auth to remain queryable")
-	}
-	if DBStatusForAuth(updated) != DBStatusQuotaLimited {
-		t.Fatalf("db status = %d, want %d", DBStatusForAuth(updated), DBStatusQuotaLimited)
-	}
-	if updated.Disabled {
-		t.Fatalf("expected auth not disabled")
-	}
-	if !updated.Unavailable {
-		t.Fatalf("expected auth unavailable")
-	}
-	if updated.LastError == nil || updated.LastError.Code != "quota_limited" {
-		t.Fatalf("last error = %#v, want quota_limited", updated.LastError)
-	}
-	if models := reg.GetModelsForClient(auth.ID); len(models) != 0 {
-		t.Fatalf("models = %v, want empty after unregister", models)
-	}
-}
-
-func TestManager_MarkResult_UsageLimitReachedLongResetMovesToQuotaLimitedAndUnregisters(t *testing.T) {
-	m := NewManager(nil, nil, nil)
-	auth := &Auth{
-		ID:       "auth-usage-limit-plus",
-		Provider: "codex",
-	}
-	if _, errRegister := m.Register(context.Background(), auth); errRegister != nil {
-		t.Fatalf("register auth: %v", errRegister)
-	}
-
-	model := "gpt-5.3-codex"
-	reg := registry.GetGlobalRegistry()
-	reg.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
-	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
-
-	raw := `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_at":1776924664,"resets_in_seconds":603641}}`
-	m.MarkResult(context.Background(), Result{
-		AuthID:   auth.ID,
-		Provider: auth.Provider,
-		Model:    model,
-		Success:  false,
-		Error: &Error{
-			HTTPStatus: http.StatusTooManyRequests,
-			Message:    raw,
-		},
-	})
-
-	updated, ok := m.GetByID(auth.ID)
-	if !ok || updated == nil {
-		t.Fatalf("expected auth to remain queryable")
-	}
-	if DBStatusForAuth(updated) != DBStatusQuotaLimited {
-		t.Fatalf("db status = %d, want %d", DBStatusForAuth(updated), DBStatusQuotaLimited)
-	}
-	if updated.Disabled {
-		t.Fatalf("expected auth not disabled")
-	}
-	if !updated.Unavailable {
-		t.Fatalf("expected auth unavailable")
-	}
-	if updated.LastError == nil || updated.LastError.Code != "quota_limited" {
-		t.Fatalf("last error = %#v, want quota_limited", updated.LastError)
-	}
-	if models := reg.GetModelsForClient(auth.ID); len(models) != 0 {
-		t.Fatalf("models = %v, want empty after unregister", models)
-	}
-}
-
-func TestManager_MarkResult_UsageLimitReachedShortResetDoesNotMoveToQuotaLimitedOrUnregister(t *testing.T) {
-	m := NewManager(nil, nil, nil)
-	auth := &Auth{
-		ID:       "auth-usage-limit-plus-short-reset",
-		Provider: "codex",
-	}
-	if _, errRegister := m.Register(context.Background(), auth); errRegister != nil {
-		t.Fatalf("register auth: %v", errRegister)
-	}
-
-	model := "gpt-5.3-codex"
-	reg := registry.GetGlobalRegistry()
-	reg.RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
-	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
-
-	raw := `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_at":1776924664,"resets_in_seconds":1200}}`
-	m.MarkResult(context.Background(), Result{
-		AuthID:   auth.ID,
-		Provider: auth.Provider,
-		Model:    model,
-		Success:  false,
-		Error: &Error{
-			HTTPStatus: http.StatusTooManyRequests,
-			Message:    raw,
-		},
-	})
-
-	updated, ok := m.GetByID(auth.ID)
-	if !ok || updated == nil {
-		t.Fatalf("expected auth to remain queryable")
-	}
-	if DBStatusForAuth(updated) != DBStatusActive {
-		t.Fatalf("db status = %d, want %d", DBStatusForAuth(updated), DBStatusActive)
-	}
-	if updated.LastError == nil {
-		t.Fatalf("expected last error to be recorded")
-	}
-	if models := reg.GetModelsForClient(auth.ID); len(models) == 0 {
-		t.Fatalf("expected models to stay registered")
-	}
-}
-
-func TestManager_TokenInvalidatedUnauthorized_AutoDisablesAuthAndFallsBack(t *testing.T) {
-	m := NewManager(nil, nil, nil)
-	rawReason := `{"error":{"message":"Your authentication token has been invalidated. Please try signing in again.","type":"invalid_request_error","code":"token_invalidated"},"status":401}`
-	executor := &authFallbackExecutor{
-		id: "claude",
-		executeErrors: map[string]error{
-			"aa-bad-auth": &Error{
-				HTTPStatus: http.StatusUnauthorized,
-				Message:    rawReason,
-			},
-		},
-	}
-	m.RegisterExecutor(executor)
-
-	model := "claude-opus-4-6"
-	badAuth := &Auth{ID: "aa-bad-auth", Provider: "claude"}
-	goodAuth := &Auth{ID: "bb-good-auth", Provider: "claude"}
-
-	reg := registry.GetGlobalRegistry()
-	reg.RegisterClient(badAuth.ID, "claude", []*registry.ModelInfo{{ID: model}})
-	reg.RegisterClient(goodAuth.ID, "claude", []*registry.ModelInfo{{ID: model}})
-	t.Cleanup(func() {
-		reg.UnregisterClient(badAuth.ID)
-		reg.UnregisterClient(goodAuth.ID)
-	})
-
-	if _, err := m.Register(context.Background(), badAuth); err != nil {
-		t.Fatalf("register bad auth: %v", err)
-	}
-	if _, err := m.Register(context.Background(), goodAuth); err != nil {
-		t.Fatalf("register good auth: %v", err)
-	}
-
-	request := cliproxyexecutor.Request{Model: model}
-	for i := 0; i < 2; i++ {
-		resp, err := m.Execute(context.Background(), []string{"claude"}, request, cliproxyexecutor.Options{})
-		if err != nil {
-			t.Fatalf("execute %d error = %v, want success", i, err)
+		if updated.Unavailable || !updated.NextRetryAfter.IsZero() {
+			t.Fatalf("%s unexpectedly cooled down at auth level: unavailable=%v nextRetryAfter=%v", id, updated.Unavailable, updated.NextRetryAfter)
 		}
-		if string(resp.Payload) != goodAuth.ID {
-			t.Fatalf("execute %d payload = %q, want %q", i, string(resp.Payload), goodAuth.ID)
+		if state := updated.ModelStates[model]; state != nil && (state.Unavailable || !state.NextRetryAfter.IsZero()) {
+			t.Fatalf("%s unexpectedly cooled down at model level: %#v", id, state)
 		}
-	}
-
-	got := executor.ExecuteCalls()
-	want := []string{badAuth.ID, goodAuth.ID, goodAuth.ID}
-	if len(got) != len(want) {
-		t.Fatalf("execute calls = %v, want %v", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("execute call %d auth = %q, want %q", i, got[i], want[i])
-		}
-	}
-
-	updatedBad, ok := m.GetByID(badAuth.ID)
-	if !ok || updatedBad == nil {
-		t.Fatalf("expected bad auth to remain registered")
-	}
-	if !updatedBad.Disabled || updatedBad.Status != StatusDisabled {
-		t.Fatalf("bad auth status = disabled:%v status:%s, want disabled auth", updatedBad.Disabled, updatedBad.Status)
-	}
-	if updatedBad.StatusMessage != rawReason {
-		t.Fatalf("status message = %q, want raw reason %q", updatedBad.StatusMessage, rawReason)
-	}
-	if updatedBad.LastError == nil || updatedBad.LastError.Message != rawReason {
-		t.Fatalf("last error = %#v, want raw reason %q", updatedBad.LastError, rawReason)
-	}
-	if models := reg.GetModelsForClient(badAuth.ID); len(models) != 0 {
-		t.Fatalf("bad auth models = %v, want empty after auto-disable", models)
 	}
 }

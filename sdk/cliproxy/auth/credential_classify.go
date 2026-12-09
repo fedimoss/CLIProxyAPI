@@ -53,7 +53,7 @@ const shortUsageLimitResetSeconds = 1800
 // quotaKeywords park the credential (status 3). Terminal keywords disable it (status 2).
 // Order matters: the first keyword found wins, and quota keywords are listed first.
 var (
-	credentialQuotaKeywords = []string{"usage_limit_reached", "insufficient_quota"}
+	credentialQuotaKeywords    = []string{"usage_limit_reached", "insufficient_quota"}
 	credentialTerminalKeywords = []string{
 		"account_deactivated",
 		"invalid_api_key",

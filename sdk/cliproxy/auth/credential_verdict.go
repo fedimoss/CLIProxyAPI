@@ -94,12 +94,14 @@ func (m *Manager) applyCredentialVerdict(ctx context.Context, authID string, ver
 	if ok && auth != nil {
 		applyCredentialVerdictLocked(auth, verdict, now)
 		m.storeAuthLocked(auth)
-		persistCtx, cancelPersist := detachedPersistContext(ctx)
-		_ = m.persist(persistCtx, auth)
-		cancelPersist()
 		snapshot = auth.Clone()
 	}
 	m.mu.Unlock()
+	if snapshot != nil {
+		persistCtx, cancelPersist := detachedPersistContext(ctx)
+		_ = m.persist(persistCtx, snapshot)
+		cancelPersist()
+	}
 	return snapshot
 }
 
@@ -135,7 +137,7 @@ func applyCredentialVerdictLocked(auth *Auth, verdict CredentialVerdict, now tim
 		// panel's quota display, so a parked credential stays diagnosable.
 		auth.Quota = QuotaState{
 			Exceeded:   true,
-			Reason:     "quota",
+			Reason:     "credential_quota",
 			ObservedAt: auth.Quota.ObservedAt,
 			Signals:    auth.Quota.Signals,
 		}
