@@ -207,35 +207,45 @@ func (h *Handler) UploadAuthFileV2(c *gin.Context) {
 		return
 	}
 	ctx = PopulateAuthContext(ctx, c)
-	if file, err := c.FormFile("file"); err == nil && file != nil {
-		name := filepath.Base(file.Filename)
-		if !strings.HasSuffix(strings.ToLower(name), ".json") {
-			c.JSON(400, gin.H{"error": "file must be .json"})
+	fileHeaders, errMultipart := h.multipartAuthFileHeaders(c)
+	if errMultipart != nil {
+		c.JSON(clienterror.HTTPStatusFromErrorOr(errMultipart, http.StatusBadRequest), gin.H{"error": fmt.Sprintf("invalid multipart form: %v", errMultipart)})
+		return
+	}
+	if len(fileHeaders) == 1 {
+		_, oauthID, status, errUpload := h.uploadAuthFileHeaderToDB(ctx, fileHeaders[0])
+		if errUpload != nil {
+			c.JSON(status, gin.H{"error": errUpload.Error()})
 			return
 		}
-		f, errOpen := file.Open()
-		if errOpen != nil {
-			c.JSON(400, gin.H{"error": "failed to open uploaded file"})
+		c.JSON(http.StatusOK, gin.H{"status": "ok", "id": oauthID})
+		return
+	}
+	if len(fileHeaders) > 1 {
+		uploaded := make([]string, 0, len(fileHeaders))
+		failed := make([]gin.H, 0)
+		for _, file := range fileHeaders {
+			name, _, _, errUpload := h.uploadAuthFileHeaderToDB(ctx, file)
+			if errUpload != nil {
+				failureName := name
+				if failureName == "" && file != nil {
+					failureName = filepath.Base(file.Filename)
+				}
+				failed = append(failed, gin.H{"name": failureName, "error": errUpload.Error()})
+				continue
+			}
+			uploaded = append(uploaded, name)
+		}
+		if len(failed) > 0 {
+			c.JSON(http.StatusMultiStatus, gin.H{
+				"status":   "partial",
+				"uploaded": len(uploaded),
+				"files":    uploaded,
+				"failed":   failed,
+			})
 			return
 		}
-		defer func() { _ = f.Close() }()
-
-		data, errRead := io.ReadAll(f)
-		if errRead != nil {
-			c.JSON(400, gin.H{"error": "failed to read uploaded file"})
-			return
-		}
-		record, errBuild := buildAuthRecordFromJSON(data)
-		if errBuild != nil {
-			c.JSON(400, gin.H{"error": errBuild.Error()})
-			return
-		}
-		oauthID, errSave := h.saveTokenRecord(ctx, record)
-		if errSave != nil {
-			c.JSON(500, gin.H{"error": errSave.Error()})
-			return
-		}
-		c.JSON(200, gin.H{"status": "ok", "id": oauthID})
+		c.JSON(http.StatusOK, gin.H{"status": "ok", "uploaded": len(uploaded), "files": uploaded})
 		return
 	}
 	//
@@ -264,6 +274,35 @@ func (h *Handler) UploadAuthFileV2(c *gin.Context) {
 		return
 	}
 	c.JSON(200, gin.H{"status": "ok", "id": oauthID})
+}
+
+func (h *Handler) uploadAuthFileHeaderToDB(ctx context.Context, file *multipart.FileHeader) (string, string, int, error) {
+	if file == nil {
+		return "", "", http.StatusBadRequest, fmt.Errorf("no file uploaded")
+	}
+	name := filepath.Base(file.Filename)
+	if !strings.HasSuffix(strings.ToLower(name), ".json") {
+		return name, "", http.StatusBadRequest, fmt.Errorf("file must be .json")
+	}
+	f, errOpen := file.Open()
+	if errOpen != nil {
+		return name, "", http.StatusBadRequest, fmt.Errorf("failed to open uploaded file")
+	}
+	defer func() { _ = f.Close() }()
+
+	data, errRead := io.ReadAll(f)
+	if errRead != nil {
+		return name, "", http.StatusBadRequest, fmt.Errorf("failed to read uploaded file")
+	}
+	record, errBuild := buildAuthRecordFromJSON(data)
+	if errBuild != nil {
+		return name, "", http.StatusBadRequest, errBuild
+	}
+	oauthID, errSave := h.saveTokenRecord(ctx, record)
+	if errSave != nil {
+		return name, "", http.StatusInternalServerError, errSave
+	}
+	return name, oauthID, http.StatusOK, nil
 }
 
 // buildAuthRecordFromJSON 从JSON数据构建认证记录
@@ -780,6 +819,7 @@ func (h *Handler) DeleteAuthData(c *gin.Context) {
 	}
 	failed := make([]gin.H, 0)
 	deletedIDs := make([]string, 0, len(names))
+	deletedFiles := make([]string, 0, len(names))
 	for _, name := range names {
 		authID := name
 		if target := h.findAuthForDelete(name); target != nil && strings.TrimSpace(target.ID) != "" {
@@ -793,19 +833,21 @@ func (h *Handler) DeleteAuthData(c *gin.Context) {
 			continue
 		}
 		deletedIDs = append(deletedIDs, authID)
+		deletedFiles = append(deletedFiles, name)
 	}
 
 	if len(failed) > 0 {
 		c.JSON(http.StatusMultiStatus, gin.H{
 			"status":  "partial",
-			"deleted": len(deletedIDs),
+			"deleted": len(deletedFiles),
+			"files":   deletedFiles,
 			"names":   deletedIDs,
 			"failed":  failed,
 		})
 		return
 	}
 
-	c.JSON(200, gin.H{"status": "ok", "deleted": len(deletedIDs), "names": deletedIDs})
+	c.JSON(200, gin.H{"status": "ok", "deleted": len(deletedFiles), "files": deletedFiles, "names": deletedIDs})
 }
 
 func isTruthyFlag(v string) bool {

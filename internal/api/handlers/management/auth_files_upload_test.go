@@ -3,6 +3,7 @@ package management
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -116,5 +117,144 @@ func TestUploadAuthFile_InvokesPostAuthPersistHook(t *testing.T) {
 	}
 	if hookedAuth.ID != "codex-user@example.com.json" {
 		t.Fatalf("hooked auth ID = %q, want codex-user@example.com.json", hookedAuth.ID)
+	}
+}
+
+type skipFileUploadTestStore struct {
+	*memoryAuthStore
+}
+
+func (s *skipFileUploadTestStore) SkipFileAuth() bool { return true }
+
+func (s *skipFileUploadTestStore) Save(_ context.Context, auth *coreauth.Auth) (string, error) {
+	if auth == nil {
+		return "", nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.items == nil {
+		s.items = make(map[string]*coreauth.Auth)
+	}
+	id := auth.ID
+	if id == "" {
+		id = fmt.Sprintf("saved-%d", len(s.items)+1)
+	}
+	s.items[id] = auth
+	return "", nil
+}
+
+type uploadTestFile struct {
+	name    string
+	content string
+}
+
+func performDBModeUploadRequest(t *testing.T, h *Handler, files []uploadTestFile) *httptest.ResponseRecorder {
+	t.Helper()
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	for _, file := range files {
+		part, err := writer.CreateFormFile("file", file.name)
+		if err != nil {
+			t.Fatalf("failed to create multipart file: %v", err)
+		}
+		if _, err = part.Write([]byte(file.content)); err != nil {
+			t.Fatalf("failed to write multipart content: %v", err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("failed to close multipart writer: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	req := httptest.NewRequest(http.MethodPost, "/v8/management/credentials", &body)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	ctx.Request = req
+	h.UploadAuthFileV8(ctx)
+	return rec
+}
+
+func TestUploadAuthFileV8_MultipleFilesReceipt(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "")
+	gin.SetMode(gin.TestMode)
+
+	authDir := t.TempDir()
+	manager := coreauth.NewManager(nil, nil, nil)
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, manager)
+	store := &skipFileUploadTestStore{memoryAuthStore: &memoryAuthStore{}}
+	h.tokenStore = store
+
+	rec := performDBModeUploadRequest(t, h, []uploadTestFile{
+		{name: "alpha.json", content: `{"type":"codex","email":"alpha@example.com"}`},
+		{name: "beta.json", content: `{"type":"codex","email":"beta@example.com"}`},
+	})
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected upload status %d, got %d with body %s", http.StatusOK, rec.Code, rec.Body.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+	if payload["status"] != "ok" {
+		t.Fatalf("expected status ok, got %#v", payload["status"])
+	}
+	if got, _ := payload["uploaded"].(float64); int(got) != 2 {
+		t.Fatalf("expected uploaded=2, got %#v", payload["uploaded"])
+	}
+	files := payload["files"].([]any)
+	if len(files) != 2 || files[0] != "alpha.json" || files[1] != "beta.json" {
+		t.Fatalf("unexpected uploaded files: %#v", files)
+	}
+	if len(store.items) != 2 {
+		t.Fatalf("expected 2 saved auths, got %d", len(store.items))
+	}
+}
+
+func TestUploadAuthFileV8_MultipleFilesPartialReceipt(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "")
+	gin.SetMode(gin.TestMode)
+
+	authDir := t.TempDir()
+	manager := coreauth.NewManager(nil, nil, nil)
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, manager)
+	store := &skipFileUploadTestStore{memoryAuthStore: &memoryAuthStore{}}
+	h.tokenStore = store
+
+	rec := performDBModeUploadRequest(t, h, []uploadTestFile{
+		{name: "alpha.json", content: `{"type":"codex","email":"alpha@example.com"}`},
+		{name: "broken.json", content: `{not-json`},
+	})
+
+	if rec.Code != http.StatusMultiStatus {
+		t.Fatalf("expected upload status %d, got %d with body %s", http.StatusMultiStatus, rec.Code, rec.Body.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+	if payload["status"] != "partial" {
+		t.Fatalf("expected status partial, got %#v", payload["status"])
+	}
+	if got, _ := payload["uploaded"].(float64); int(got) != 1 {
+		t.Fatalf("expected uploaded=1, got %#v", payload["uploaded"])
+	}
+	files := payload["files"].([]any)
+	if len(files) != 1 || files[0] != "alpha.json" {
+		t.Fatalf("unexpected uploaded files: %#v", files)
+	}
+	failed := payload["failed"].([]any)
+	if len(failed) != 1 {
+		t.Fatalf("expected 1 failed upload, got %#v", failed)
+	}
+	failure, _ := failed[0].(map[string]any)
+	if failure["name"] != "broken.json" {
+		t.Fatalf("expected failed name broken.json, got %#v", failure["name"])
+	}
+	if msg, _ := failure["error"].(string); msg == "" {
+		t.Fatalf("expected non-empty error, got %#v", failure["error"])
+	}
+	if len(store.items) != 1 {
+		t.Fatalf("expected 1 saved auth, got %d", len(store.items))
 	}
 }
