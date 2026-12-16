@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 
+	"github.com/MoeForge/moego/json"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -100,6 +102,61 @@ func TestQuotaProviderCapability_Direct(t *testing.T) {
 	}
 	if resp.Groups[0].Buckets[0].RemainingFraction != 0.75 {
 		t.Fatalf("unexpected remaining fraction: %f", resp.Groups[0].Buckets[0].RemainingFraction)
+	}
+}
+
+func TestQuotaProviderFetchReceivesDatabaseCredentialJSON(t *testing.T) {
+	// 数据库凭据没有物理 auth 文件，额度请求仍应拿到完整的 StorageJSON。
+	var got pluginapi.QuotaFetchRequest
+	provider := &testQuotaProvider{
+		identifier: "zai",
+		fetchFn: func(_ context.Context, req pluginapi.QuotaFetchRequest) (pluginapi.QuotaFetchResponse, error) {
+			got = req
+			return pluginapi.QuotaFetchResponse{}, nil
+		},
+	}
+	host := newHostWithRecords(capabilityRecord{
+		id: "cpa-auth-zai",
+		plugin: pluginapi.Plugin{Capabilities: pluginapi.Capabilities{
+			QuotaProvider: provider,
+		}},
+	})
+	manager := coreauth.NewManager(nil, nil, nil)
+	host.SetAuthManager(manager)
+
+	auth := &coreauth.Auth{
+		ID:         "oauth_db_record",
+		Provider:   "zai",
+		FileName:   "oauth_db_record",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"path": "oauth_db_record"},
+		Metadata: map[string]any{
+			"type":               "zai",
+			"oauth_access_token": "oauth-token",
+			"project_id":         "project-1",
+		},
+	}
+	auth.EnsureIndex()
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+
+	_, handled, errFetch := host.FetchQuotaByPlugin(context.Background(), "cpa-auth-zai", pluginapi.QuotaFetchRequest{
+		AuthIndex: auth.Index,
+		Provider:  "zai",
+	})
+	if errFetch != nil || !handled {
+		t.Fatalf("FetchQuotaByPlugin() handled=%t error=%v", handled, errFetch)
+	}
+	var storage map[string]any
+	if errUnmarshal := json.Unmarshal(got.StorageJSON, &storage); errUnmarshal != nil {
+		t.Fatalf("decode storage json: %v", errUnmarshal)
+	}
+	if storage["oauth_access_token"] != "oauth-token" {
+		t.Fatalf("quota request StorageJSON = %s, want stored oauth token", got.StorageJSON)
+	}
+	if got.Metadata["type"] != "zai" {
+		t.Fatalf("quota request metadata = %#v, want auth metadata", got.Metadata)
 	}
 }
 

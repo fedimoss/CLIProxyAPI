@@ -1906,8 +1906,11 @@ func storageJSONFromAuth(auth *coreauth.Auth) []byte {
 	if auth == nil {
 		return nil
 	}
+	// RawJSON() 为空时回退到 Metadata，兼容数据库加载后没有插件 Storage 的凭据。
 	if rawProvider, okRaw := auth.Storage.(interface{ RawJSON() []byte }); okRaw {
-		return bytes.Clone(rawProvider.RawJSON())
+		if raw := bytes.TrimSpace(rawProvider.RawJSON()); len(raw) > 0 {
+			return bytes.Clone(raw)
+		}
 	}
 	if len(auth.Metadata) == 0 {
 		return nil

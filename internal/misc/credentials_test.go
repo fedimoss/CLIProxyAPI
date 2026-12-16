@@ -50,6 +50,42 @@ func TestMergeMetadata(t *testing.T) {
 	}
 }
 
+type rawJSONCredentialSource struct {
+	payload []byte
+}
+
+func (s rawJSONCredentialSource) RawJSON() []byte {
+	return s.payload
+}
+
+func TestMergeMetadataPreservesRawJSONCredential(t *testing.T) {
+	// 验证 RawJSON 存储中的 token 不会在 metadata 合并过程中被丢弃。
+	source := rawJSONCredentialSource{payload: []byte(`{
+		"type":"zai",
+		"oauth_access_token":"oauth-token",
+		"biz_access_token":"biz-token",
+		"project_id":"project-old"
+	}`)}
+	metadata := map[string]any{
+		"organization_id": "org-1",
+		"project_id":      "project-new",
+	}
+
+	result, err := MergeMetadata(source, metadata)
+	if err != nil {
+		t.Fatalf("MergeMetadata() error = %v", err)
+	}
+	if result["oauth_access_token"] != "oauth-token" || result["biz_access_token"] != "biz-token" {
+		t.Fatalf("raw credential tokens were dropped: %#v", result)
+	}
+	if result["type"] != "zai" || result["organization_id"] != "org-1" {
+		t.Fatalf("credential metadata missing: %#v", result)
+	}
+	if result["project_id"] != "project-new" {
+		t.Fatalf("metadata did not override raw project_id: %#v", result)
+	}
+}
+
 func TestWriteFileAtomic_SyncsTempFileBeforeCloseAndRename(t *testing.T) {
 	tempDir := t.TempDir()
 	targetPath := filepath.Join(tempDir, "auth.json")

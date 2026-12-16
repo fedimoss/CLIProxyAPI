@@ -2,17 +2,18 @@ package store
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
 	"gitee.com/chunanyong/zorm"
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clioauth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/entity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-	"github.com/tidwall/gjson"
 )
 
 // DBTokenStore stores OAuth auth records in the database.
@@ -55,16 +56,29 @@ func (s *DBTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (strin
 	if auth == nil {
 		return "", fmt.Errorf("dbstore: auth is nil")
 	}
-	if auth.Metadata == nil {
+	if auth.Metadata == nil && auth.Storage == nil {
 		return "", fmt.Errorf("dbstore: %s has no serializable metadata", auth.ID)
 	}
-	oauthJSON, errMarshal := json.Marshal(auth.Metadata)
+	// 数据库模式需要同时持久化 Storage 中的原始 token 与 Metadata，避免插件 OAuth 凭据丢失 token。
+	if auth.Storage != nil && auth.Metadata != nil {
+		if setter, ok := auth.Storage.(interface{ SetMetadata(map[string]any) }); ok {
+			setter.SetMetadata(auth.Metadata)
+		}
+	}
+	merged, errMerge := misc.MergeMetadata(auth.Storage, auth.Metadata)
+	if errMerge != nil {
+		return "", fmt.Errorf("dbstore: marshal credential failed: %w", errMerge)
+	}
+	if len(merged) == 0 {
+		return "", fmt.Errorf("dbstore: %s has no serializable metadata", auth.ID)
+	}
+	oauthJSON, errMarshal := json.Marshal(merged)
 	if errMarshal != nil {
-		return "", fmt.Errorf("dbstore: marshal metadata failed: %w", errMarshal)
+		return "", fmt.Errorf("dbstore: marshal credential failed: %w", errMarshal)
 	}
 
 	now := time.Now()
-	accountID := strings.TrimSpace(gjson.GetBytes(oauthJSON, "account_id").String())
+	accountID := strings.TrimSpace(ojson.GetBytes(oauthJSON, "account_id").String())
 	record := entity.CLIOauth{
 		ID:        auth.ID,
 		Oauth:     string(oauthJSON),

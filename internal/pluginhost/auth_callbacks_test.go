@@ -140,6 +140,75 @@ func TestHostAuthGetCallbackReturnsPhysicalJSONByAuthIndex(t *testing.T) {
 	}
 }
 
+func TestHostAuthGetCallbackFallsBackToStoredJSONForDatabaseAuth(t *testing.T) {
+	const storedJSON = `{"type":"zai","oauth_access_token":"oauth-token","biz_access_token":"biz-token","project_id":"project-1"}`
+	// 覆盖数据库模式下的两类凭据：登录后内存中的 Storage，以及重启后仅剩的 Metadata。
+	tests := []struct {
+		name     string
+		metadata map[string]any
+		storage  *memoryAuthStorage
+	}{
+		{
+			name:     "in-memory plugin storage",
+			metadata: map[string]any{"type": "zai", "project_id": "project-1"},
+			storage:  &memoryAuthStorage{payload: []byte(storedJSON)},
+		},
+		{
+			name: "database metadata",
+			metadata: map[string]any{
+				"type":               "zai",
+				"oauth_access_token": "oauth-token",
+				"biz_access_token":   "biz-token",
+				"project_id":         "project-1",
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			auth := &coreauth.Auth{
+				ID:         "oauth_db_record",
+				Provider:   "zai",
+				FileName:   "oauth_db_record",
+				Label:      "Z.ai account",
+				Status:     coreauth.StatusActive,
+				Attributes: map[string]string{"path": "oauth_db_record"},
+				Metadata:   test.metadata,
+			}
+			if test.storage != nil {
+				auth.Storage = test.storage
+			}
+			auth.EnsureIndex()
+
+			host := New()
+			host.SetAuthManager(coreauth.NewManager(nil, nil, nil))
+			if _, errRegister := host.currentAuthManager().Register(context.Background(), auth); errRegister != nil {
+				t.Fatalf("register auth: %v", errRegister)
+			}
+
+			req, errMarshal := json.Marshal(pluginapi.HostAuthGetRequest{AuthIndex: auth.Index})
+			if errMarshal != nil {
+				t.Fatalf("marshal request: %v", errMarshal)
+			}
+			rawResp, errCall := host.callFromPlugin(context.Background(), pluginabi.MethodHostAuthGet, req)
+			if errCall != nil {
+				t.Fatalf("callFromPlugin() error = %v", errCall)
+			}
+			resp, errDecode := decodeRPCEnvelope[rpcHostAuthGetResponse](rawResp)
+			if errDecode != nil {
+				t.Fatalf("decode response: %v", errDecode)
+			}
+			var decoded map[string]any
+			if errUnmarshal := json.Unmarshal(resp.JSON, &decoded); errUnmarshal != nil {
+				t.Fatalf("unmarshal auth json: %v", errUnmarshal)
+			}
+			if decoded["oauth_access_token"] != "oauth-token" || decoded["biz_access_token"] != "biz-token" {
+				t.Fatalf("decoded json = %#v, want stored credential tokens", decoded)
+			}
+		})
+	}
+}
+
 func TestHostAuthListCallbackFallsBackToDisk(t *testing.T) {
 	authDir := t.TempDir()
 	path := filepath.Join(authDir, "claude-a.json")

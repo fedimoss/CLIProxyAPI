@@ -322,24 +322,34 @@ func (h *Host) authPhysicalJSONByIndex(authIndex string) (*coreauth.Auth, []byte
 		return nil, nil, errGet
 	}
 	path := strings.TrimSpace(authAttribute(auth, "path"))
+	if path != "" {
+		data, errRead := os.ReadFile(path)
+		if errRead == nil {
+			if len(bytes.TrimSpace(data)) == 0 {
+				return nil, nil, fmt.Errorf("auth file is empty for auth_index %s", authIndex)
+			}
+			var metadata map[string]any
+			if errUnmarshal := json.Unmarshal(data, &metadata); errUnmarshal != nil {
+				return nil, nil, fmt.Errorf("invalid auth file for auth_index %s: %w", authIndex, errUnmarshal)
+			}
+			return auth, data, nil
+		}
+		if !os.IsNotExist(errRead) {
+			return nil, nil, fmt.Errorf("failed to read auth file: %w", errRead)
+		}
+	}
+	// 数据库模式和内存态凭据没有物理 auth 文件，文件不存在时回退到内存或数据库中的完整凭据 JSON。
+	if rawJSON := storageJSONFromAuth(auth); len(bytes.TrimSpace(rawJSON)) > 0 {
+		var metadata map[string]any
+		if errUnmarshal := json.Unmarshal(rawJSON, &metadata); errUnmarshal != nil {
+			return nil, nil, fmt.Errorf("invalid auth record for auth_index %s: %w", authIndex, errUnmarshal)
+		}
+		return auth, rawJSON, nil
+	}
 	if path == "" {
 		return nil, nil, fmt.Errorf("auth file path not found for auth_index %s", authIndex)
 	}
-	data, errRead := os.ReadFile(path)
-	if errRead != nil {
-		if os.IsNotExist(errRead) {
-			return nil, nil, fmt.Errorf("auth file not found for auth_index %s", authIndex)
-		}
-		return nil, nil, fmt.Errorf("failed to read auth file: %w", errRead)
-	}
-	if len(bytesTrimSpace(data)) == 0 {
-		return nil, nil, fmt.Errorf("auth file is empty for auth_index %s", authIndex)
-	}
-	var metadata map[string]any
-	if errUnmarshal := json.Unmarshal(data, &metadata); errUnmarshal != nil {
-		return nil, nil, fmt.Errorf("invalid auth file for auth_index %s: %w", authIndex, errUnmarshal)
-	}
-	return auth, data, nil
+	return nil, nil, fmt.Errorf("auth file not found for auth_index %s", authIndex)
 }
 
 func validateHostAuthSaveRequest(req pluginapi.HostAuthSaveRequest) (string, []byte, error) {

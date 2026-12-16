@@ -1,6 +1,7 @@
 package misc
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -36,6 +37,16 @@ func MergeMetadata(source any, metadata map[string]any) (map[string]any, error) 
 		data = make(map[string]any, len(srcMap)+len(metadata))
 		for k, v := range srcMap {
 			data[k] = v
+		}
+	} else if rawSource, ok := source.(interface{ RawJSON() []byte }); ok {
+		// 插件 token 存储把凭据放在未导出的 rawJSON 中，优先读取 RawJSON() 避免序列化时丢失 token。
+		if raw := bytes.TrimSpace(rawSource.RawJSON()); len(raw) > 0 {
+			if errUnmarshal := json.Unmarshal(raw, &data); errUnmarshal != nil {
+				return nil, fmt.Errorf("failed to unmarshal raw credential: %w", errUnmarshal)
+			}
+		}
+		if data == nil {
+			data = make(map[string]any)
 		}
 	} else if source != nil {
 		// Slow path: marshal to JSON and back to map to respect JSON tags
