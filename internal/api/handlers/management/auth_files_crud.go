@@ -56,7 +56,7 @@ func (h *Handler) DownloadAuthFile(c *gin.Context) {
 	c.Data(200, "application/json", data)
 }
 
-// DownloadAuthData 从数据库下载认证数据
+// DownloadAuthData downloads credential data from the database.
 func (h *Handler) DownloadAuthData(c *gin.Context) {
 	id := c.Query("name")
 	if id == "" {
@@ -76,10 +76,22 @@ func (h *Handler) DownloadAuthData(c *gin.Context) {
 		c.JSON(404, gin.H{"error": "auth not found"})
 		return
 	}
-	oauthData := cLIOauth.Oauth
+	oauthData := stripAuthManagementState(cLIOauth.Oauth)
 	fileName := id + ".json"
 	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, fileName))
 	c.Data(200, "application/octet-stream", []byte(oauthData))
+}
+
+// stripAuthManagementState removes management-only runtime fields so an exported
+// credential can be imported again as an active credential.
+func stripAuthManagementState(raw string) string {
+	doc := ojson.NewDocString(raw)
+	if doc == nil {
+		return raw
+	}
+	_ = doc.Delete("disabled")
+	_ = doc.Delete("db_status")
+	return doc.String()
 }
 
 // UploadAuthFile 上传认证文件：支持 multipart 或原始 JSON（带 ?name= 参数）
@@ -305,7 +317,9 @@ func (h *Handler) uploadAuthFileHeaderToDB(ctx context.Context, file *multipart.
 	return name, oauthID, http.StatusOK, nil
 }
 
-// buildAuthRecordFromJSON 从JSON数据构建认证记录
+// buildAuthRecordFromJSON builds an auth record from uploaded JSON data.
+// Management-only runtime fields (disabled, db_status) are discarded so a freshly
+// uploaded credential always starts active, even when re-importing an old export.
 func buildAuthRecordFromJSON(data []byte) (*coreauth.Auth, error) {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 {
@@ -315,6 +329,8 @@ func buildAuthRecordFromJSON(data []byte) (*coreauth.Auth, error) {
 	if err := json.Unmarshal(trimmed, &metadata); err != nil {
 		return nil, fmt.Errorf("invalid auth json: %w", err)
 	}
+	delete(metadata, "disabled")
+	delete(metadata, "db_status")
 	provider := strings.TrimSpace(valueAsString(metadata["type"]))
 	if provider == "" {
 		provider = "unknown"
@@ -324,14 +340,10 @@ func buildAuthRecordFromJSON(data []byte) (*coreauth.Auth, error) {
 	if email := strings.TrimSpace(valueAsString(metadata["email"])); email != "" {
 		label = email
 	}
-	disabled := false
-	if v, ok := metadata["disabled"].(bool); ok {
-		disabled = v
-	}
 	return &coreauth.Auth{
 		Provider:  provider,
 		Label:     label,
-		Disabled:  disabled,
+		Disabled:  false,
 		Status:    coreauth.StatusActive,
 		Metadata:  metadata,
 		CreatedAt: time.Now(),
